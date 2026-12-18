@@ -19,19 +19,110 @@ namespace ToolCore
     internal class DrillData : WorkData
     {
         internal IMyVoxelBase Voxel;
+
+        /// <summary>
+        /// The job, its tool, and the voxel cells it may read and write (storage coordinates, padded by one cell).
+        /// </summary>
+        internal ToolComp Comp;
+        internal Action<WorkData> Work;
+        /// <summary>The running job, so unloading can wait for it.</summary>
+        internal ParallelTasks.Task Job;
+        /// <summary>The tool's definition and values when the job started; its region was worked out from them.</summary>
+        internal Definitions.ToolDefinition Def;
+        internal Definitions.ToolDefinition.ActionDefinition Values;
+
+        /// <summary>The admin rates when the job started: voxel cut and ore yield multipliers.</summary>
+        internal float Amount = 1f;
+        internal float Yield = 1f;
+        internal IMyStorage RegionStorage;
+        internal BoundingBoxI Region;
         internal Vector3I Min;
         internal Vector3I Max;
         internal Vector3D Origin;
         internal Vector3D Direction;
 
+        /// <summary>
+        /// Box of a cuboid drill in voxel storage space. Each job has its own, so jobs started together do not share it.
+        /// </summary>
+        internal MyOrientedBoundingBoxD Obb;
+
+        /// <summary>
+        /// Work layers by distance. The lists are kept between jobs and only emptied.
+        /// </summary>
         internal readonly Dictionary<int, List<PositionData>> WorkLayers = new Dictionary<int, List<PositionData>>();
         internal readonly List<StorageInfo> StorageDatas = new List<StorageInfo>();
+        private readonly List<StorageInfo> _storageInfoPool = new List<StorageInfo>();
+        private int _storageInfosUsed;
+
+        internal void AddToLayer(int index, PositionData data)
+        {
+            List<PositionData> layer;
+            if (!WorkLayers.TryGetValue(index, out layer))
+            {
+                layer = new List<PositionData>();
+                WorkLayers[index] = layer;
+            }
+            layer.Add(data);
+        }
+
+        internal void ClearLayers()
+        {
+            foreach (var layer in WorkLayers.Values)
+                layer.Clear();
+        }
+
+        internal StorageInfo AddStorageInfo(Vector3I min, Vector3I max, bool dirty)
+        {
+            StorageInfo info;
+            if (_storageInfosUsed < _storageInfoPool.Count)
+            {
+                info = _storageInfoPool[_storageInfosUsed];
+                info.Min = min;
+                info.Max = max;
+                info.Dirty = dirty;
+            }
+            else
+            {
+                info = new StorageInfo(min, max, dirty);
+                _storageInfoPool.Add(info);
+            }
+            _storageInfosUsed++;
+            StorageDatas.Add(info);
+            return info;
+        }
+
+        /// <summary>
+        /// Ore mined by this job. Written only by the worker running the job and merged into the tool on the main thread.
+        /// </summary>
+        internal readonly Dictionary<string, float> Yields = new Dictionary<string, float>();
+
+        /// <summary>
+        /// Voxel read buffer, reused between jobs (Resize keeps the arrays when they are big enough).
+        /// </summary>
+        internal readonly MyStorageData Storage = new MyStorageData();
+
+        internal void AddYield(string ore, float amount)
+        {
+            float current;
+            Yields.TryGetValue(ore, out current);
+            Yields[ore] = current + amount;
+        }
 
         internal void Clean()
         {
             Voxel = null;
-            WorkLayers.Clear();
+            Comp = null;
+            Work = null;
+            RegionStorage = null;
+            Job = default(ParallelTasks.Task);
+            Def = null;
+            Values = null;
+            Amount = 1f;
+            Yield = 1f;
+            ClearLayers();
             StorageDatas.Clear();
+            _storageInfosUsed = 0;
+            Yields.Clear();
         }
     }
 
@@ -42,11 +133,10 @@ namespace ToolCore
         {
             try
             {
-                var session = ToolSession.Instance;
-                var modeData = comp.ModeMap[comp.Mode];
-                var def = modeData.Definition;
+                var session = comp.Session;
+                var def = ((DrillData)workData).Def; // as when the job started: the mode or action can change while it runs
                 var drillData = (DrillData)workData;
-                var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
+                var toolValues = ((DrillData)workData).Values;
                 var forward = drillData.Direction;
                 var radius = toolValues.Radius;
                 var extendedRadius = radius + 0.5f;
@@ -59,11 +149,11 @@ namespace ToolCore
 
                 //if (def.Debug) session.DrawBoxes.ClearImmediate();
 
-                var reduction = (int)(toolValues.Speed * 255);
+                var reduction = (int)(toolValues.Speed * drillData.Amount * 255);
                 using ((voxel as MyVoxelBase).Pin())
                 {
                     StorageInfo info = null;
-                    var data = new MyStorageData();
+                    var data = drillData.Storage;
                     data.Resize(min, max);
                     voxel.Storage.ReadRange(data, MyStorageDataTypeFlags.ContentAndMaterial, 0, min, max);
 
@@ -90,8 +180,7 @@ namespace ToolCore
 
                         if (!foundContent)
                         {
-                            info = new StorageInfo(min, max);
-                            drillData.StorageDatas.Add(info);
+                            info = drillData.AddStorageInfo(min, max, false);
                             foundContent = true;
                         }
 
@@ -118,19 +207,17 @@ namespace ToolCore
                                 radialDist = (float)offset.Length();
                                 break;
                             default:
+                                radialDist = (float)offset.Length(); // the sphere's edge is softened as in the other orders
                                 break;
                         }
 
                         var posData = new PositionData(i, radialDist, info);
 
-                        var roundDist = MathHelper.RoundToInt(dist);
+                        // Layers start at 0 (OutsideIn on a rotated box measures along the voxel axes and can come out below 0)
+                        var roundDist = Math.Max(0, MathHelper.RoundToInt(dist));
                         if (roundDist > maxLayer) maxLayer = roundDist;
 
-                        List<PositionData> layer;
-                        if (drillData.WorkLayers.TryGetValue(roundDist, out layer))
-                            layer.Add(posData);
-                        else
-                            drillData.WorkLayers[roundDist] = new List<PositionData>() { posData };
+                        drillData.AddToLayer(roundDist, posData);
                     }
 
                     var removedContent = false;
@@ -154,20 +241,18 @@ namespace ToolCore
                             content = data.Content(index);
                             material = data.Material(index);
 
-                            var voxelDef = MyDefinitionManager.Static.GetVoxelMaterialDefinition(material);
-                            var validVoxel = voxelDef != null;
+                            var validVoxel = session.MaterialValid[material];
 
                             var harvestRatio = 1f;
                             var hardness = 1f;
                             var removal = reduction;
                             if (validVoxel)
                             {
-                                hardness = session.MaterialModifiers[voxelDef];
+                                hardness = session.MaterialHardness[material];
                                 if (def.HasMaterialModifiers)
                                 {
-                                    var modifiers = def.MaterialModifiers[voxelDef];
-                                    hardness /= modifiers.Speed > 0 ? modifiers.Speed : 1f;
-                                    harvestRatio = modifiers.HarvestRatio;
+                                    hardness /= def.MaterialSpeed[material];
+                                    harvestRatio = def.MaterialHarvest[material];
                                 }
                                 removal = (int)(removal / hardness);
                             }
@@ -187,7 +272,8 @@ namespace ToolCore
                             if (removal <= 0)
                                 continue;
 
-                            positionData.StorageInfo.Dirty = true;
+                            if (toolValues.DestroyVoxels)
+                                positionData.StorageInfo.Dirty = true; // only a drill that removes voxels changes the storage
 
                             var effectiveContent = MathHelper.FloorToInt(removal * hardness);
                             maxContent = Math.Max(maxContent, effectiveContent);
@@ -220,13 +306,13 @@ namespace ToolCore
                                 comp.Working = true;
                             }
 
-                            harvestRatio *= toolValues.HarvestRatio;
-                            if (harvestRatio > 0 && session.IsServer && validVoxel && !string.IsNullOrEmpty(voxelDef.MinedOre))
+                            harvestRatio *= toolValues.HarvestRatio * drillData.Yield;
+                            var ore = session.MaterialOre[material];
+                            if (harvestRatio > 0 && session.IsServer && ore != null)
                             {
-                                var yield = harvestRatio * voxelDef.MinedOreRatio * session.VoxelHarvestRatio * removal / 255f;
+                                var yield = harvestRatio * session.MaterialOreRatio[material] * session.VoxelHarvestRatio * removal / 255f;
 
-                                if (!comp.Yields.TryAdd(voxelDef.MinedOre, yield))
-                                    comp.Yields[voxelDef.MinedOre] += yield;
+                                drillData.AddYield(ore, yield);
                             }
 
 							if (toolValues.DestroyVoxels)
@@ -248,12 +334,12 @@ namespace ToolCore
 						voxel.Storage.WriteRange(data, MyStorageDataTypeFlags.Content, min, max, false);
 					}
                 }
-                drillData.WorkLayers.Clear();
+                drillData.ClearLayers();
 
             }
             catch(Exception ex)
             {
-                Logs.LogException(ex);
+                comp.Session.Logs.LogException(ex);
             }
         }
 
@@ -261,30 +347,32 @@ namespace ToolCore
         {
             try
             {
-                var session = ToolSession.Instance;
-                var modeData = comp.ModeMap[comp.Mode];
-                var def = modeData.Definition;
-                var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
+                var session = comp.Session;
+                var def = ((DrillData)workData).Def; // as when the job started: the mode or action can change while it runs
+                var toolValues = ((DrillData)workData).Values;
                 var drillData = (DrillData)workData;
 
                 var voxel = drillData.Voxel;
                 var min = drillData.Min;
                 var max = drillData.Max;
 
-                var centre = drillData.Origin - (Vector3D)min;
                 var forward = drillData.Direction;
                 var radius = toolValues.Radius;
                 var length = toolValues.Length;
+                // The cylinder spans its origin point +- length/2, as the debug drawing and the grid shape show it. The origin
+                // was moved back by length/2 (CalculateWorldVectors): its centre is length/2 forward again.
+                var centre = drillData.Origin - (Vector3D)min + forward * (length / 2);
+                var halfLength = length / 2;
 
-                var lenPlusSqr = def.Location == Location.Centre ? Math.Pow(length / 2 + 0.5f, 2) : Math.Pow(length + 0.5f, 2);
-                var lenMinusSqr = Math.Pow(length - 0.5f, 2);
+                var lenPlusSqr = Math.Pow(halfLength + 0.5f, 2);
+                var lenMinusSqr = Math.Pow(Math.Max(0f, halfLength - 0.5f), 2);
                 var radiusPlusSqr = (float)Math.Pow(radius + 0.5f, 2);
                 var radiusMinusSqr = (float)Math.Pow(radius - 0.5f, 2);
 
-                var reduction = (int)(toolValues.Speed * 255);
+                var reduction = (int)(toolValues.Speed * drillData.Amount * 255);
                 using ((voxel as MyVoxelBase).Pin())
                 {
-                    var data = new MyStorageData();
+                    var data = drillData.Storage;
                     data.Resize(min, max);
                     voxel.Storage.ReadRange(data, MyStorageDataTypeFlags.ContentAndMaterial, 0, min, max);
 
@@ -315,7 +403,7 @@ namespace ToolCore
                         if (axialDistSqr > lenPlusSqr)
                             continue;
 
-                        var axialDist = axialDistSqr > lenMinusSqr ? length + 0.5f - (float)Math.Sqrt(axialDistSqr) : 1f;
+                        var axialDist = axialDistSqr > lenMinusSqr ? halfLength + 0.5f - (float)Math.Sqrt(axialDistSqr) : 1f;
                         var radialDist = radialDistSqr > radiusMinusSqr ? radius + 0.5f - (float)Math.Sqrt(radialDistSqr) : 1f;
 
                         var dist = 0f;
@@ -339,13 +427,11 @@ namespace ToolCore
 
                         var posData = new PositionData(i, axialDist, radialDist);
 
-                        var roundDist = MathHelper.RoundToInt(dist);
+                        // Layers start at 0 (OutsideIn on a rotated box measures along the voxel axes and can come out below 0)
+                        var roundDist = Math.Max(0, MathHelper.RoundToInt(dist));
                         if (roundDist > maxLayer) maxLayer = roundDist;
 
-                        List<PositionData> layer;
-                        if (drillData.WorkLayers.TryGetValue(roundDist, out layer))
-                            layer.Add(posData);
-                        else drillData.WorkLayers[roundDist] = new List<PositionData>() { posData };
+                        drillData.AddToLayer(roundDist, posData);
                     }
 
                     var removedContent = false;
@@ -368,22 +454,20 @@ namespace ToolCore
                             content = data.Content(index);
                             material = data.Material(index);
 
-                            var voxelDef = MyDefinitionManager.Static.GetVoxelMaterialDefinition(material);
-                            var validVoxel = voxelDef != null;
+                            var validVoxel = session.MaterialValid[material];
 
                             var harvestRatio = 1f;
                             var hardness = 1f;
                             var removal = reduction;
                             if (validVoxel)
                             {
-                                hardness = session.MaterialModifiers[voxelDef];
+                                hardness = session.MaterialHardness[material];
                                 if (def.HasMaterialModifiers)
                                 {
-                                    var modifiers = def.MaterialModifiers[voxelDef];
-                                    hardness /= modifiers.Speed > 0 ? modifiers.Speed : 1f;
-                                    harvestRatio = modifiers.HarvestRatio;
+                                    hardness /= def.MaterialSpeed[material];
+                                    harvestRatio = def.MaterialHarvest[material];
                                 }
-                                removal = (int)(reduction / hardness);
+                                removal = (int)(removal / hardness);
                             }
                             removal = Math.Min(removal, content);
 
@@ -424,13 +508,13 @@ namespace ToolCore
                                 comp.Working = true;
                             }
 
-                            harvestRatio *= toolValues.HarvestRatio;
-                            if (harvestRatio > 0 && session.IsServer && validVoxel && !string.IsNullOrEmpty(voxelDef.MinedOre))
+                            harvestRatio *= toolValues.HarvestRatio * drillData.Yield;
+                            var ore = session.MaterialOre[material];
+                            if (harvestRatio > 0 && session.IsServer && ore != null)
                             {
-                                var yield = removal * harvestRatio * voxelDef.MinedOreRatio * session.VoxelHarvestRatio / 255f;
+                                var yield = removal * harvestRatio * session.MaterialOreRatio[material] * session.VoxelHarvestRatio / 255f;
 
-                                if (!comp.Yields.TryAdd(voxelDef.MinedOre, yield))
-                                    comp.Yields[voxelDef.MinedOre] += yield;
+                                drillData.AddYield(ore, yield);
                             }
 
 							if (toolValues.DestroyVoxels)
@@ -449,260 +533,265 @@ namespace ToolCore
 
                     if (removedContent && toolValues.DestroyVoxels)
                     {
-                        drillData.StorageDatas.Add(new StorageInfo(min, max, true));
+                        drillData.AddStorageInfo(min, max, true);
 						voxel.Storage.WriteRange(data, MyStorageDataTypeFlags.Content, min, max, false);
                     }
 
                 }
-                drillData.WorkLayers.Clear();
+                drillData.ClearLayers();
             }
             catch (Exception ex)
             {
-                Logs.LogException(ex);
+                comp.Session.Logs.LogException(ex);
             }
         }
 
         internal static void DrillLine(this ToolComp comp, WorkData workData)
         {
-            var session = ToolSession.Instance;
-            var modeData = comp.ModeMap[comp.Mode];
-            var def = modeData.Definition;
-
-            var drillData = (DrillData)workData;
-            var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
-            var origin = drillData.Origin;
-            var worldForward = drillData.Direction;
-            var length = toolValues.Length;
-            var radius = toolValues.Radius;
-            var radiusMinusSqr = (float)Math.Pow(radius - 0.5f, 2);
-            var radiusSqr = radius * radius;
-            var halfLenSqr = radiusSqr;
-            var reduction = (int)(toolValues.Speed * 255);
-
-            var voxel = drillData.Voxel;
-            var size = voxel.Storage.Size;
-
-
-            var totalLen = 0f;
-            var segmentLen = 2f * radius;
-
-            //comp.Session.DrawBoxes.ClearImmediate();
-
-            Vector3I pos = new Vector3I();
-
-            byte content;
-            byte material;
-
-            Vector3D localForward;
-            var matrixNI = voxel.PositionComp.WorldMatrixNormalizedInv;
-            Vector3D.TransformNormal(ref worldForward, ref matrixNI, out localForward);
-            var voxelWorldExtent = Vector3D.TransformNormal((voxel as MyVoxelBase).SizeInMetresHalf, voxel.WorldMatrix);
-
-            var maxLayer = 0;
-            using ((voxel as MyVoxelBase).Pin())
+            try
             {
-                while (totalLen < toolValues.Length)
+                var session = comp.Session;
+                var def = ((DrillData)workData).Def; // as when the job started: the mode or action can change while it runs
+
+                var drillData = (DrillData)workData;
+                var toolValues = ((DrillData)workData).Values;
+                var origin = drillData.Origin;
+                var worldForward = drillData.Direction;
+                var length = toolValues.Length;
+                var radius = toolValues.Radius;
+                if (radius <= 0f)
+                    return; // a definition with no radius: the segment loop below would never end
+                var radiusMinusSqr = (float)Math.Pow(radius - 0.5f, 2);
+                var radiusSqr = radius * radius;
+                var halfLenSqr = radiusSqr;
+                var reduction = (int)(toolValues.Speed * drillData.Amount * 255);
+
+                var voxel = drillData.Voxel;
+                var size = voxel.Storage.Size - Vector3I.One; // the last cell in the storage
+
+
+                var totalLen = 0f;
+                var segmentLen = 2f * radius;
+
+                //comp.Session.DrawBoxes.ClearImmediate();
+
+                Vector3I pos = new Vector3I();
+
+                byte content;
+                byte material;
+
+                Vector3D localForward;
+                var matrixNI = voxel.PositionComp.WorldMatrixNormalizedInv;
+                Vector3D.TransformNormal(ref worldForward, ref matrixNI, out localForward);
+                var voxelWorldExtent = Vector3D.TransformNormal((voxel as MyVoxelBase).SizeInMetresHalf, voxel.WorldMatrix);
+
+                var maxLayer = 0;
+                using ((voxel as MyVoxelBase).Pin())
                 {
-                    totalLen += segmentLen;
-                    var centreLen = totalLen - radius;
-
-                    var worldCentre = origin + worldForward * centreLen;
-                    var localCentre = Vector3D.Transform(worldCentre + voxelWorldExtent, voxel.WorldMatrixNormalizedInv);
-
-                    var minExtent = Vector3I.Round(localCentre - radius - 1);
-                    var maxExtent = Vector3I.Round(localCentre + radius + 1);
-
-                    var min = Vector3I.Max(minExtent, Vector3I.Zero);
-                    var max = Vector3I.Min(maxExtent, size);
-
-                    StorageInfo info = null;
-                    var data = new MyStorageData();
-                    data.Resize(min, max);
-                    voxel.Storage.ReadRange(data, MyStorageDataTypeFlags.ContentAndMaterial, 0, min, max);
-
-                    var foundContent = false;
-                    for (int i = min.X; i <= max.X; i++)
+                    while (totalLen < toolValues.Length)
                     {
-                        pos.X = i;
-                        for (int j = min.Y; j <= max.Y; j++)
-                        {
-                            pos.Y = j;
-                            for (int k = min.Z; k <= max.Z; k++)
-                            {
-                                pos.Z = k;
+                        totalLen += segmentLen;
+                        var centreLen = totalLen - radius;
 
-                                var relativePos = pos - min;
-                                var index = data.ComputeLinear(ref relativePos);
-                                if (index < 0 || index > data.SizeLinear)
-                                    continue;
+                        var worldCentre = origin + worldForward * centreLen;
+                        var localCentre = Vector3D.Transform(worldCentre + voxelWorldExtent, voxel.WorldMatrixNormalizedInv);
 
-                                content = data.Content(index);
-                                if (content == 0)
-                                    continue;
+                        var minExtent = Vector3I.Round(localCentre - radius - 1);
+                        var maxExtent = Vector3I.Round(localCentre + radius + 1);
 
-                                var offset = (Vector3D)pos - localCentre;
-                                var radial = Vector3D.ProjectOnPlane(ref offset, ref localForward);
-                                var radialDistSqr = (float)radial.LengthSquared();
-                                if (radialDistSqr > radiusSqr)
-                                    continue;
-                                var axial = Vector3D.ProjectOnVector(ref offset, ref localForward);
-                                var axialDistSqr = (float)axial.LengthSquared();
-                                if (axialDistSqr > halfLenSqr)
-                                    continue;
-
-                                var centreLenMinus = centreLen - 0.5f;
-                                var axialDist = axialDistSqr > (centreLenMinus * centreLenMinus) ? centreLen + 0.5f - (float)Math.Sqrt(axialDistSqr) : 1f;
-                                var radialDist = radialDistSqr > radiusMinusSqr ? radius + 0.5f - (float)Math.Sqrt(radialDistSqr) : 1f;
-
-                                if (!foundContent)
-                                {
-                                    info = new StorageInfo(min, max);
-                                    drillData.StorageDatas.Add(info);
-                                    foundContent = true;
-                                }
-
-                                var dist = 0f;
-                                switch (def.Pattern)
-                                {
-                                    case WorkOrder.InsideOut:
-                                        dist = (float)radial.Length();
-                                        break;
-                                    case WorkOrder.OutsideIn:
-                                        dist = radius - (float)radial.Length();
-                                        break;
-                                    case WorkOrder.Forward:
-                                        dist = centreLen + (float)axial.Length() * Math.Sign(Vector3D.Dot(axial, localForward));
-                                        break;
-                                    case WorkOrder.Backward:
-                                        dist = centreLen - (float)axial.Length() * Math.Sign(Vector3D.Dot(axial, localForward));
-                                        break;
-                                    default:
-                                        break;
-                                }
-
-                                var posData = new PositionData(index, axialDist, radialDist, info);
-
-                                var roundDist = MathHelper.RoundToInt(dist);
-                                if (roundDist > maxLayer) maxLayer = roundDist;
-
-                                List<PositionData> layer;
-                                if (drillData.WorkLayers.TryGetValue(roundDist, out layer))
-                                    layer.Add(posData);
-                                else
-                                    drillData.WorkLayers[roundDist] = new List<PositionData>() { posData };
-
-                                //if (Debug)
-                                //{
-                                //    var matrix = voxel.PositionComp.WorldMatrixRef;
-                                //    matrix.Translation = voxel.PositionLeftBottomCorner;
-                                //    var lowerHalf = (Vector3D)testPos - 0.5;
-                                //    var upperHalf = (Vector3D)testPos + 0.5;
-                                //    var bbb = new BoundingBoxD(lowerHalf, upperHalf);
-                                //    var obb = new MyOrientedBoundingBoxD(bbb, matrix);
-                                //    DrawBoxes.Add(new MyTuple<MyOrientedBoundingBoxD, int>(obb, StorageDatas.Count % 4));
-                                //}
-
-                            }
-                        }
-                    }
-
-                    if ((int)def.Pattern <= 2)
-                        reduction = (int)(toolValues.Speed * 255);
-
-                    var hit = false;
-                    for (int i = 0; i <= maxLayer; i++)
-                    {
-                        List<PositionData> layer;
-                        if (!drillData.WorkLayers.TryGetValue(i, out layer))
+                        var min = Vector3I.Max(minExtent, Vector3I.Zero);
+                        var max = Vector3I.Min(maxExtent, size);
+                        // This segment lies outside the storage on some axis: nothing to cut here, the next one may be inside
+                        if (min.X > max.X || min.Y > max.Y || min.Z > max.Z)
                             continue;
 
-                        var maxContent = 0;
-                        for (int j = 0; j < layer.Count; j++)
+                        StorageInfo info = null;
+                        var data = drillData.Storage;
+                        data.Resize(min, max);
+                        voxel.Storage.ReadRange(data, MyStorageDataTypeFlags.ContentAndMaterial, 0, min, max);
+
+                        var foundContent = false;
+                        for (int i = min.X; i <= max.X; i++)
                         {
-                            var posData = layer[j];
-                            var index = posData.Index;
-                            var dist1 = posData.Distance;
-                            var dist2 = posData.Distance2;
-
-                            content = data.Content(index);
-                            material = data.Material(index);
-
-                            var voxelDef = MyDefinitionManager.Static.GetVoxelMaterialDefinition(material);
-                            var validVoxel = voxelDef != null;
-
-                            var harvestRatio = 1f;
-                            var hardness = 1f;
-                            var removal = reduction;
-                            if (validVoxel)
+                            pos.X = i;
+                            for (int j = min.Y; j <= max.Y; j++)
                             {
-                                hardness = session.MaterialModifiers[voxelDef];
-                                if (def.HasMaterialModifiers)
+                                pos.Y = j;
+                                for (int k = min.Z; k <= max.Z; k++)
                                 {
-                                    var modifiers = def.MaterialModifiers[voxelDef];
-                                    hardness /= modifiers.Speed > 0 ? modifiers.Speed : 1f;
-                                    harvestRatio = modifiers.HarvestRatio;
+                                    pos.Z = k;
+
+                                    var relativePos = pos - min;
+                                    var index = data.ComputeLinear(ref relativePos);
+                                    if (index < 0 || index >= data.SizeLinear)
+                                        continue;
+
+                                    content = data.Content(index);
+                                    if (content == 0)
+                                        continue;
+
+                                    var offset = (Vector3D)pos - localCentre;
+                                    var radial = Vector3D.ProjectOnPlane(ref offset, ref localForward);
+                                    var radialDistSqr = (float)radial.LengthSquared();
+                                    if (radialDistSqr > radiusSqr)
+                                        continue;
+                                    var axial = Vector3D.ProjectOnVector(ref offset, ref localForward);
+                                    var axialDistSqr = (float)axial.LengthSquared();
+                                    if (axialDistSqr > halfLenSqr)
+                                        continue;
+
+                                    var centreLenMinus = centreLen - 0.5f;
+                                    var axialDist = axialDistSqr > (centreLenMinus * centreLenMinus) ? centreLen + 0.5f - (float)Math.Sqrt(axialDistSqr) : 1f;
+                                    var radialDist = radialDistSqr > radiusMinusSqr ? radius + 0.5f - (float)Math.Sqrt(radialDistSqr) : 1f;
+
+                                    if (!foundContent)
+                                    {
+                                        info = drillData.AddStorageInfo(min, max, false);
+                                        foundContent = true;
+                                    }
+
+                                    var dist = 0f;
+                                    switch (def.Pattern)
+                                    {
+                                        case WorkOrder.InsideOut:
+                                            dist = (float)radial.Length();
+                                            break;
+                                        case WorkOrder.OutsideIn:
+                                            dist = radius - (float)radial.Length();
+                                            break;
+                                        case WorkOrder.Forward:
+                                            dist = centreLen + (float)axial.Length() * Math.Sign(Vector3D.Dot(axial, localForward));
+                                            break;
+                                        case WorkOrder.Backward:
+                                            dist = centreLen - (float)axial.Length() * Math.Sign(Vector3D.Dot(axial, localForward));
+                                            break;
+                                        default:
+                                            break;
+                                    }
+
+                                    var posData = new PositionData(index, axialDist, radialDist, info);
+
+                                    var roundDist = MathHelper.RoundToInt(dist);
+                                    if (roundDist > maxLayer) maxLayer = roundDist;
+
+                                    drillData.AddToLayer(roundDist, posData);
+
+                                    //if (Debug)
+                                    //{
+                                    //    var matrix = voxel.PositionComp.WorldMatrixRef;
+                                    //    matrix.Translation = voxel.PositionLeftBottomCorner;
+                                    //    var lowerHalf = (Vector3D)testPos - 0.5;
+                                    //    var upperHalf = (Vector3D)testPos + 0.5;
+                                    //    var bbb = new BoundingBoxD(lowerHalf, upperHalf);
+                                    //    var obb = new MyOrientedBoundingBoxD(bbb, matrix);
+                                    //    DrawBoxes.Add(new MyTuple<MyOrientedBoundingBoxD, int>(obb, StorageDatas.Count % 4));
+                                    //}
+
                                 }
-                                removal = (int)(reduction / hardness);
                             }
-                            removal = Math.Min(removal, content);
-
-                            var overlap = dist1 * dist2;
-                            if (overlap < 1f)
-                            {
-                                overlap *= 255;
-                                var excluded = 255 - MathHelper.FloorToInt(overlap);
-                                var excess = content - excluded;
-                                if (excess <= 0f)
-                                    continue;
-
-                                removal = Math.Min(removal, excess);
-                            }
-
-                            if (removal <= 0)
-                                continue;
-
-                            posData.StorageInfo.Dirty = true;
-
-                            var effectiveContent = MathHelper.FloorToInt(removal * hardness);
-                            maxContent = Math.Max(maxContent, effectiveContent);
-
-                            if (!hit)
-                            {
-                                hit = true;
-                                comp.Working = true;
-                            }
-
-                            harvestRatio *= toolValues.HarvestRatio;
-                            if (harvestRatio > 0 && session.IsServer && validVoxel && !string.IsNullOrEmpty(voxelDef.MinedOre))
-                            {
-                                var yield = removal * harvestRatio * voxelDef.MinedOreRatio * session.VoxelHarvestRatio / 255f;
-                                if (!comp.Yields.TryAdd(voxelDef.MinedOre, yield))
-                                    comp.Yields[voxelDef.MinedOre] += yield;
-                            }
-
-							if (toolValues.DestroyVoxels)
-							{
-								var newContent = content - removal;
-								data.Content(index, (byte)newContent);
-								if (newContent == 0)
-									data.Material(index, byte.MaxValue);
-							}
                         }
 
-                        reduction -= maxContent;
-                        if (reduction <= 0)
+                        if ((int)def.Pattern <= 2)
+                            reduction = (int)(toolValues.Speed * drillData.Amount * 255);
+
+                        var hit = false;
+                        for (int i = 0; i <= maxLayer; i++)
+                        {
+                            List<PositionData> layer;
+                            if (!drillData.WorkLayers.TryGetValue(i, out layer))
+                                continue;
+
+                            var maxContent = 0;
+                            for (int j = 0; j < layer.Count; j++)
+                            {
+                                var posData = layer[j];
+                                var index = posData.Index;
+                                var dist1 = posData.Distance;
+                                var dist2 = posData.Distance2;
+
+                                content = data.Content(index);
+                                material = data.Material(index);
+
+                                var validVoxel = session.MaterialValid[material];
+
+                                var harvestRatio = 1f;
+                                var hardness = 1f;
+                                var removal = reduction;
+                                if (validVoxel)
+                                {
+                                    hardness = session.MaterialHardness[material];
+                                    if (def.HasMaterialModifiers)
+                                    {
+                                        hardness /= def.MaterialSpeed[material];
+                                        harvestRatio = def.MaterialHarvest[material];
+                                    }
+                                    removal = (int)(removal / hardness);
+                                }
+                                removal = Math.Min(removal, content);
+
+                                var overlap = dist1 * dist2;
+                                if (overlap < 1f)
+                                {
+                                    overlap *= 255;
+                                    var excluded = 255 - MathHelper.FloorToInt(overlap);
+                                    var excess = content - excluded;
+                                    if (excess <= 0f)
+                                        continue;
+
+                                    removal = Math.Min(removal, excess);
+                                }
+
+                                if (removal <= 0)
+                                    continue;
+
+                                if (toolValues.DestroyVoxels)
+                                    posData.StorageInfo.Dirty = true; // only a drill that removes voxels changes the storage
+
+                                var effectiveContent = MathHelper.FloorToInt(removal * hardness);
+                                maxContent = Math.Max(maxContent, effectiveContent);
+
+                                if (!hit)
+                                {
+                                    hit = true;
+                                    comp.Working = true;
+                                }
+
+                                harvestRatio *= toolValues.HarvestRatio * drillData.Yield;
+                                var ore = session.MaterialOre[material];
+                                if (harvestRatio > 0 && session.IsServer && ore != null)
+                                {
+                                    var yield = removal * harvestRatio * session.MaterialOreRatio[material] * session.VoxelHarvestRatio / 255f;
+                                    drillData.AddYield(ore, yield);
+                                }
+
+    							if (toolValues.DestroyVoxels)
+    							{
+    								var newContent = content - removal;
+    								data.Content(index, (byte)newContent);
+    								if (newContent == 0)
+    									data.Material(index, byte.MaxValue);
+    							}
+                            }
+
+                            reduction -= maxContent;
+                            if (reduction <= 0)
+                                break;
+                        }
+                        drillData.ClearLayers();
+
+                        if (hit && toolValues.DestroyVoxels)
+                        {
+                            voxel.Storage.WriteRange(data, MyStorageDataTypeFlags.Content, min, max, false);
+                        }
+
+                        if (reduction <= 0 && (int)def.Pattern > 2)
                             break;
                     }
-                    drillData.WorkLayers.Clear();
-
-					if (toolValues.DestroyVoxels)
-					{
-						voxel.Storage.WriteRange(data, MyStorageDataTypeFlags.Content, min, max, false);
-					}
-
-                    if (reduction <= 0 && (int)def.Pattern > 2)
-                        break;
                 }
+            }
+            catch (Exception ex)
+            {
+                comp.Session.Logs.LogException(ex);
             }
         }
 
@@ -710,11 +799,10 @@ namespace ToolCore
         {
             try
             {
-                var session = ToolSession.Instance;
-                var modeData = comp.ModeMap[comp.Mode];
-                var def = modeData.Definition;
+                var session = comp.Session;
+                var def = ((DrillData)workData).Def; // as when the job started: the mode or action can change while it runs
                 var drillData = (DrillData)workData;
-                var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
+                var toolValues = ((DrillData)workData).Values;
                 var forward = drillData.Direction;
                 var radius = toolValues.BoundingRadius;
                 var hE = toolValues.HalfExtent;
@@ -726,10 +814,10 @@ namespace ToolCore
 
                 //if (def.Debug) session.DrawBoxes.ClearImmediate();
 
-                var reduction = (int)(toolValues.Speed * 255);
+                var reduction = (int)(toolValues.Speed * drillData.Amount * 255);
                 using ((voxel as MyVoxelBase).Pin())
                 {
-                    var data = new MyStorageData();
+                    var data = drillData.Storage;
                     data.Resize(min, max);
                     voxel.Storage.ReadRange(data, MyStorageDataTypeFlags.ContentAndMaterial, 0, min, max);
 
@@ -740,8 +828,7 @@ namespace ToolCore
                     byte material;
 
                     var maxLayer = 0;
-                    var foundContent = false;
-                    var obb = comp.Obb;
+                    var obb = drillData.Obb;
                     for (int i = 0; i < data.SizeLinear; i++)
                     {
                         content = data.Content(i);
@@ -758,8 +845,6 @@ namespace ToolCore
 
                         if (containment == ContainmentType.Disjoint)
                             continue;
-
-                        foundContent = true;
 
                         var offset = posD - centre;
 
@@ -786,13 +871,11 @@ namespace ToolCore
 
                         var posData = new PositionData(i, dist, minPos, containment == ContainmentType.Contains);
 
-                        var roundDist = MathHelper.RoundToInt(dist);
+                        // Layers start at 0 (OutsideIn on a rotated box measures along the voxel axes and can come out below 0)
+                        var roundDist = Math.Max(0, MathHelper.RoundToInt(dist));
                         if (roundDist > maxLayer) maxLayer = roundDist;
 
-                        List<PositionData> layer;
-                        if (drillData.WorkLayers.TryGetValue(roundDist, out layer))
-                            layer.Add(posData);
-                        else drillData.WorkLayers[roundDist] = new List<PositionData>() { posData };
+                        drillData.AddToLayer(roundDist, posData);
                     }
 
                     var removedContent = false;
@@ -812,20 +895,18 @@ namespace ToolCore
                             content = data.Content(index);
                             material = data.Material(index);
 
-                            var voxelDef = MyDefinitionManager.Static.GetVoxelMaterialDefinition(material);
-                            var validVoxel = voxelDef != null;
+                            var validVoxel = session.MaterialValid[material];
 
                             var harvestRatio = 1f;
                             var hardness = 1f;
                             var removal = reduction;
                             if (validVoxel)
                             {
-                                hardness = session.MaterialModifiers[voxelDef];
+                                hardness = session.MaterialHardness[material];
                                 if (def.HasMaterialModifiers)
                                 {
-                                    var modifiers = def.MaterialModifiers[voxelDef];
-                                    hardness /= modifiers.Speed > 0 ? modifiers.Speed : 1f;
-                                    harvestRatio = modifiers.HarvestRatio;
+                                    hardness /= def.MaterialSpeed[material];
+                                    harvestRatio = def.MaterialHarvest[material];
                                 }
                                 removal = (int)(removal / hardness);
                             }
@@ -878,13 +959,13 @@ namespace ToolCore
                                 comp.Working = true;
                             }
 
-                            harvestRatio *= toolValues.HarvestRatio;
-                            if (harvestRatio > 0 && session.IsServer && validVoxel && !string.IsNullOrEmpty(voxelDef.MinedOre))
+                            harvestRatio *= toolValues.HarvestRatio * drillData.Yield;
+                            var ore = session.MaterialOre[material];
+                            if (harvestRatio > 0 && session.IsServer && ore != null)
                             {
-                                var yield = removal * harvestRatio * voxelDef.MinedOreRatio * session.VoxelHarvestRatio / 255f;
+                                var yield = removal * harvestRatio * session.MaterialOreRatio[material] * session.VoxelHarvestRatio / 255f;
 
-                                if (!comp.Yields.TryAdd(voxelDef.MinedOre, yield))
-                                    comp.Yields[voxelDef.MinedOre] += yield;
+                                drillData.AddYield(ore, yield);
                             }
 
 							if (toolValues.DestroyVoxels)
@@ -903,17 +984,17 @@ namespace ToolCore
 
                     if (removedContent && toolValues.DestroyVoxels)
                     {
-                        drillData.StorageDatas.Add(new StorageInfo(min, max, true));
+                        drillData.AddStorageInfo(min, max, true);
 						voxel.Storage.WriteRange(data, MyStorageDataTypeFlags.Content, min, max, false);
                     }
 
                 }
-                drillData.WorkLayers.Clear();
+                drillData.ClearLayers();
 
             }
             catch (Exception ex)
             {
-                Logs.LogException(ex);
+                comp.Session.Logs.LogException(ex);
             }
         }
 

@@ -11,7 +11,7 @@ namespace ToolCore.Session
     [MySessionComponentDescriptor(MyUpdateOrder.BeforeSimulation | MyUpdateOrder.AfterSimulation)]
     internal partial class ToolSession : MySessionComponentBase
     {
-        internal static int Tick;
+        internal int Tick;
         internal int TickMod10;
         internal int TickMod20;
         internal int TickMod60;
@@ -37,7 +37,7 @@ namespace ToolCore.Session
             MyEntities.OnEntityCreate += OnEntityCreate;
             MyEntities.OnCloseAll += OnCloseAll;
 
-            Logs.InitLogs();
+            Logs.Init();
 
             LoadDefinitions();
             LoadToolCoreDefs();
@@ -63,26 +63,25 @@ namespace ToolCore.Session
                 else
                 {
                     MyAPIGateway.Multiplayer.RegisterSecureMessageHandler(Networking.ClientPacketId, Networking.ProcessPacket);
+
+                    // The server sends its config on respawn too; asking here covers players who join already spawned
+                    Networking.RequestServerConfig();
                 }
             }
-            foreach (var faction in MyAPIGateway.Session.Factions.Factions)
-            {
-                if (!faction.Value.AcceptHumans || faction.Value.IsEveryoneNpc())
-                {
-                    foreach (var mbr in faction.Value.Members.Values)
-                        npcIDList.Add(mbr.PlayerId);
-                }
-            }
+            RefreshNpcIds();
 
             APIServer.Load();
             DSAPI.Load();
-            MGPAPI = new MultigridProjector.Api.MultigridProjectorModAgent();
 
             if (IsServer)
             {
                 Settings.LoadConfigFile();
                 LoadSettings(Settings.CoreSettings);
+                UpdateRates(true);
             }
+
+            if (!IsDedicated)
+                Admin = new Admin.AdminPanel(this);
             //Controls.CreateTerminalControls<IMyConveyorSorter>();
 
         }
@@ -103,8 +102,22 @@ namespace ToolCore.Session
 
             CompLoop();
 
+            // Changes a client sent past its packet limit: it gets the tools' real state back
+            if (IsServer && IsMultiPlayer && Tick60)
+            {
+                try { Networking.SendResyncs(); }
+                catch (Exception ex) { Logs.LogException(ex); }
+            }
+
             if (!_startComps.IsEmpty || !_startGrids.IsEmpty)
                 StartComps();
+
+            // Programmable blocks with tool events are run with them, once per tick
+            if (IsServer)
+            {
+                try { API.FlushPbEvents(); }
+                catch (Exception ex) { Logs.LogException(ex); }
+            }
 
             if (FirstRun)
             {
@@ -113,8 +126,27 @@ namespace ToolCore.Session
                 FirstRun = false;
             }
 
-            //if (Tick20 && BlockLimits.TrackPCU && AggregatorTask.IsComplete)
-            //    AggregatorTask = MyAPIGateway.Parallel.Start(BlockLimits.AggregateStatsParallel);
+            // An error in one of these must not stop the session's update: it is logged, and the next tick tries again
+            if (Tick600)
+            {
+                try { RefreshNpcIds(); }
+                catch (Exception ex) { Logs.LogException(ex); }
+            }
+
+            if (Tick60)
+            {
+                if (IsServer)
+                {
+                    try { UpdateRates(); }
+                    catch (Exception ex) { Logs.LogException(ex); }
+                }
+                try { Skins.Tick60(); }
+                catch (Exception ex) { Logs.LogException(ex); }
+                Logs.Flush();
+            }
+
+            try { Admin?.Tick(); }
+            catch (Exception ex) { Logs.LogException(ex); }
         }
 
         public override void UpdateAfterSimulation()
@@ -128,6 +160,20 @@ namespace ToolCore.Session
             {
                 Logs.LogException(ex);
             }
+        }
+
+        private void RefreshNpcIds()
+        {
+            var ids = new System.Collections.Generic.HashSet<long>();
+            foreach (var faction in MyAPIGateway.Session.Factions.Factions)
+            {
+                if (!faction.Value.AcceptHumans || faction.Value.IsEveryoneNpc())
+                {
+                    foreach (var mbr in faction.Value.Members.Values)
+                        ids.Add(mbr.PlayerId);
+                }
+            }
+            NpcIds = ids;
         }
 
         protected override void UnloadData()
@@ -156,32 +202,53 @@ namespace ToolCore.Session
                 MyAPIGateway.TerminalControls.CustomControlGetter -= Controls.CustomControlGetter;
             }
 
-            if (!AggregatorTask.IsComplete)
-                AggregatorTask.Wait();
-
             Logs.WriteLine($"Waiting for tasks to complete before closing...");
             var taskCount = 0;
-            foreach (var gridComp in GridList)
+            for (int i = 0; i < ToolList.Count; i++)
             {
-                foreach (var comp in gridComp.ToolComps)
+                var comp = ToolList[i];
+                if (!comp.GridsTask.IsComplete)
                 {
-                    if (!comp.GridsTask.IsComplete)
-                    {
-                        comp.GridsTask.Wait();
-                        taskCount++;
-                    }
+                    comp.GridsTask.Wait();
+                    taskCount++;
+                }
+            }
+            for (int i = 0; i < ClosingTasks.Count; i++)
+            {
+                if (!ClosingTasks[i].IsComplete)
+                {
+                    ClosingTasks[i].Wait();
+                    taskCount++;
+                }
+            }
+            // Drill jobs write voxels: they finish before the session goes
+            for (int i = 0; i < RunningDrills.Count; i++)
+            {
+                if (!RunningDrills[i].Job.IsComplete)
+                {
+                    RunningDrills[i].Job.Wait();
+                    taskCount++;
                 }
             }
             Logs.WriteLine($"Waited for {taskCount} tasks to complete before closing");
 
-            DSAPI.Unload();
-            APIServer.Unload();
-
-            Controls.Clean();
-            Settings.Clean();
-
-            Logs.Close();
-            Clean();
+            try
+            {
+                // Each step on its own: one that fails must not leave the others undone (the API message handler stays registered otherwise)
+                try { Admin?.Unload(); } catch (Exception ex) { Logs.LogException(ex); }
+                Admin = null;
+                try { DSAPI.Unload(); } catch (Exception ex) { Logs.LogException(ex); }
+                try { APIServer.Unload(); } catch (Exception ex) { Logs.LogException(ex); }
+                try { API.Unload(); } catch (Exception ex) { Logs.LogException(ex); }
+                try { Controls.Clean(); } catch (Exception ex) { Logs.LogException(ex); }
+                try { Settings.Clean(); } catch (Exception ex) { Logs.LogException(ex); }
+            }
+            finally
+            {
+                // The log is closed, and the session's lists cleared, whatever failed above
+                Logs.Close();
+                Clean();
+            }
 
         }
 

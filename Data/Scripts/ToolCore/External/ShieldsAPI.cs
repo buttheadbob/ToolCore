@@ -81,11 +81,31 @@ namespace DefenseShields
             foreach (var pair in dict)
                 builder.Add(pair.Key, pair.Value);
 
-            MyAPIGateway.Utilities.SendModMessage(Channel, builder.ToImmutable());
+            try
+            {
+                ApiLoad(dict);
+                IsReady = true;
+            }
+            catch (Exception ex)
+            {
+                // A Defense Shields version without one of these methods: not ready (callers check IsReady), and a later
+                // answer may load it
+                _apiInit = false;
+                IsReady = false;
+                VRage.Utils.MyLog.Default.WriteLineAndConsole("[ToolCore] Defense Shields API not loaded: " + ex.Message);
+                return;
+            }
 
-            ApiLoad(dict);
-            IsReady = true;
-            ToolSession.Instance.DSAPIReady = true;
+            // Passed on for the other mods that use the API. The game runs their handlers inside this call, without a
+            // catch: an error in one must not undo this mod's load
+            try
+            {
+                MyAPIGateway.Utilities.SendModMessage(Channel, builder.ToImmutable());
+            }
+            catch (Exception ex)
+            {
+                VRage.Utils.MyLog.Default.WriteLineAndConsole("[ToolCore] another mod's Defense Shields API handler failed: " + ex.Message);
+            }
         }
 
         private bool _isRegistered;
@@ -98,7 +118,17 @@ namespace DefenseShields
                 MyAPIGateway.Utilities.RegisterMessageHandler(Channel, HandleMessage);
             }
             if (!IsReady)
-                MyAPIGateway.Utilities.SendModMessage(Channel, "ApiEndpointRequest");
+            {
+                // Every mod's handler on the channel runs inside this call: one that throws must not stop the world's start
+                try
+                {
+                    MyAPIGateway.Utilities.SendModMessage(Channel, "ApiEndpointRequest");
+                }
+                catch (Exception ex)
+                {
+                    VRage.Utils.MyLog.Default.WriteLineAndConsole("[ToolCore] Defense Shields API request failed: " + ex.Message);
+                }
+            }
             return IsReady;
         }
 
@@ -110,57 +140,69 @@ namespace DefenseShields
                 MyAPIGateway.Utilities.UnregisterMessageHandler(Channel, HandleMessage);
             }
             IsReady = false;
-            ToolSession.Instance.DSAPIReady = false;
+        }
+
+        /// <summary>
+        /// One of the API's methods, or null when this Defense Shields has none by that name. Only the method ToolCore calls
+        /// (MatchEntToShieldFast) is required, by name and type (a missing one is named in the error); the others are read with
+        /// "as", so one it never calls, missing or of another type, does not switch the shield checks off.
+        /// </summary>
+        private static Delegate Get(IReadOnlyDictionary<string, Delegate> delegates, string name)
+        {
+            Delegate method;
+            if (!delegates.TryGetValue(name, out method) && name == "MatchEntToShieldFast")
+                throw new Exception("the API has no " + name);
+            return method;
         }
 
         public void ApiLoad(IReadOnlyDictionary<string, Delegate> delegates)
         {
             _apiInit = true;
-            _rayAttackShield = (Func<IMyTerminalBlock, RayD, long, float, bool, bool, Vector3D?>)delegates["RayAttackShield"];
-            _lineAttackShield = (Func<IMyTerminalBlock, LineD, long, float, bool, bool, Vector3D?>)delegates["LineAttackShield"];
-            _intersectEntToShieldFast = (Func<List<MyEntity>, RayD, bool, bool, long, float, MyTuple<bool, float>>)delegates["IntersectEntToShieldFast"];
-            _pointAttackShield = (Func<IMyTerminalBlock, Vector3D, long, float, bool, bool, bool, bool>)delegates["PointAttackShield"];
-            _pointAttackShieldExt = (Func<IMyTerminalBlock, Vector3D, long, float, bool, bool, bool, float?>)delegates["PointAttackShieldExt"];
-            _pointAttackShieldCon = (Func<IMyTerminalBlock, Vector3D, long, float, float, bool, bool, bool, float?>)delegates["PointAttackShieldCon"];
-            _pointAttackShieldHeat = (Func<IMyTerminalBlock, Vector3D, long, float, float, bool, bool, bool, float, float?>)delegates["PointAttackShieldHeat"];
-            _setShieldHeat = (Action<IMyTerminalBlock, int>)delegates["SetShieldHeat"];
-            _overLoad = (Action<IMyTerminalBlock>)delegates["OverLoadShield"];
-            _setCharge = (Action<IMyTerminalBlock, float>)delegates["SetCharge"];
-            _rayIntersectShield = (Func<IMyTerminalBlock, RayD, Vector3D?>)delegates["RayIntersectShield"];
-            _lineIntersectShield = (Func<IMyTerminalBlock, LineD, Vector3D?>)delegates["LineIntersectShield"];
-            _pointInShield = (Func<IMyTerminalBlock, Vector3D, bool>)delegates["PointInShield"];
-            _getShieldPercent = (Func<IMyTerminalBlock, float>)delegates["GetShieldPercent"];
-            _getShieldHeat = (Func<IMyTerminalBlock, int>)delegates["GetShieldHeat"];
-            _getChargeRate = (Func<IMyTerminalBlock, float>)delegates["GetChargeRate"];
-            _hpToChargeRatio = (Func<IMyTerminalBlock, int>)delegates["HpToChargeRatio"];
-            _getMaxCharge = (Func<IMyTerminalBlock, float>)delegates["GetMaxCharge"];
-            _getCharge = (Func<IMyTerminalBlock, float>)delegates["GetCharge"];
-            _getPowerUsed = (Func<IMyTerminalBlock, float>)delegates["GetPowerUsed"];
-            _getPowerCap = (Func<IMyTerminalBlock, float>)delegates["GetPowerCap"];
-            _getMaxHpCap = (Func<IMyTerminalBlock, float>)delegates["GetMaxHpCap"];
-            _isShieldUp = (Func<IMyTerminalBlock, bool>)delegates["IsShieldUp"];
-            _shieldStatus = (Func<IMyTerminalBlock, string>)delegates["ShieldStatus"];
-            _entityBypass = (Func<IMyTerminalBlock, IMyEntity, bool, bool>)delegates["EntityBypass"];
-            _gridHasShield = (Func<IMyCubeGrid, bool>)delegates["GridHasShield"];
-            _gridShieldOnline = (Func<IMyCubeGrid, bool>)delegates["GridShieldOnline"];
-            _protectedByShield = (Func<IMyEntity, bool>)delegates["ProtectedByShield"];
-            _getShieldBlock = (Func<IMyEntity, IMyTerminalBlock>)delegates["GetShieldBlock"];
-            _matchEntToShieldFast = (Func<IMyEntity, bool, IMyTerminalBlock>)delegates["MatchEntToShieldFast"];
-            _matchEntToShieldFastExt = (Func<MyEntity, bool, MyTuple<IMyTerminalBlock, MyTuple<bool, bool, float, float, float, int>, MyTuple<MatrixD, MatrixD>>?>)delegates["MatchEntToShieldFastExt"];
-            _matchEntToShieldFastDetails = (Func<MyEntity, bool, MyTuple<IMyTerminalBlock, MyTuple<bool, bool, float, float, float, int>, MyTuple<MatrixD, MatrixD>, MyTuple<bool, bool, float, float>>?>)delegates["MatchEntToShieldFastDetails"];
-            _isShieldBlock = (Func<IMyTerminalBlock, bool>)delegates["IsShieldBlock"];
-            _getClosestShield = (Func<Vector3D, IMyTerminalBlock>)delegates["GetClosestShield"];
-            _getDistanceToShield = (Func<IMyTerminalBlock, Vector3D, double>)delegates["GetDistanceToShield"];
-            _getClosestShieldPoint = (Func<IMyTerminalBlock, Vector3D, Vector3D?>)delegates["GetClosestShieldPoint"];
-            _getShieldInfo = (Func<MyEntity, MyTuple<bool, bool, float, float, float, int>>)delegates["GetShieldInfo"];
-            _getModulationInfo = (Func<MyEntity, MyTuple<bool, bool, float, float>>)delegates["GetModulationInfo"];
-            _getFaceInfo = (Func<IMyTerminalBlock, Vector3D, bool, MyTuple<bool, int, int, float, float>>)delegates["GetFaceInfo"];
-            _getFaceInfoAndPenChance = (Func<IMyTerminalBlock, Vector3D, bool, MyTuple<bool, int, int, float, float,float>>)delegates["GetFaceInfoAndPenChance"];
-            _addAtacker = (Action<long>)delegates["AddAttacker"];
-            _isBlockProtected = (Func<IMySlimBlock, bool>)delegates["IsBlockProtected"];
-            _getFacesFast = (Func<MyEntity, MyTuple<bool, Vector3I>>)delegates["GetFacesFast"];
-            _getLastAttackers = (Action<MyEntity, ICollection<MyTuple<long, float, uint>>>)delegates["GetLastAttackers"];
-            _isFortified = (Func<IMyTerminalBlock, bool>)delegates["IsFortified"];
+            _rayAttackShield = Get(delegates, "RayAttackShield") as Func<IMyTerminalBlock, RayD, long, float, bool, bool, Vector3D?>;
+            _lineAttackShield = Get(delegates, "LineAttackShield") as Func<IMyTerminalBlock, LineD, long, float, bool, bool, Vector3D?>;
+            _intersectEntToShieldFast = Get(delegates, "IntersectEntToShieldFast") as Func<List<MyEntity>, RayD, bool, bool, long, float, MyTuple<bool, float>>;
+            _pointAttackShield = Get(delegates, "PointAttackShield") as Func<IMyTerminalBlock, Vector3D, long, float, bool, bool, bool, bool>;
+            _pointAttackShieldExt = Get(delegates, "PointAttackShieldExt") as Func<IMyTerminalBlock, Vector3D, long, float, bool, bool, bool, float?>;
+            _pointAttackShieldCon = Get(delegates, "PointAttackShieldCon") as Func<IMyTerminalBlock, Vector3D, long, float, float, bool, bool, bool, float?>;
+            _pointAttackShieldHeat = Get(delegates, "PointAttackShieldHeat") as Func<IMyTerminalBlock, Vector3D, long, float, float, bool, bool, bool, float, float?>;
+            _setShieldHeat = Get(delegates, "SetShieldHeat") as Action<IMyTerminalBlock, int>;
+            _overLoad = Get(delegates, "OverLoadShield") as Action<IMyTerminalBlock>;
+            _setCharge = Get(delegates, "SetCharge") as Action<IMyTerminalBlock, float>;
+            _rayIntersectShield = Get(delegates, "RayIntersectShield") as Func<IMyTerminalBlock, RayD, Vector3D?>;
+            _lineIntersectShield = Get(delegates, "LineIntersectShield") as Func<IMyTerminalBlock, LineD, Vector3D?>;
+            _pointInShield = Get(delegates, "PointInShield") as Func<IMyTerminalBlock, Vector3D, bool>;
+            _getShieldPercent = Get(delegates, "GetShieldPercent") as Func<IMyTerminalBlock, float>;
+            _getShieldHeat = Get(delegates, "GetShieldHeat") as Func<IMyTerminalBlock, int>;
+            _getChargeRate = Get(delegates, "GetChargeRate") as Func<IMyTerminalBlock, float>;
+            _hpToChargeRatio = Get(delegates, "HpToChargeRatio") as Func<IMyTerminalBlock, int>;
+            _getMaxCharge = Get(delegates, "GetMaxCharge") as Func<IMyTerminalBlock, float>;
+            _getCharge = Get(delegates, "GetCharge") as Func<IMyTerminalBlock, float>;
+            _getPowerUsed = Get(delegates, "GetPowerUsed") as Func<IMyTerminalBlock, float>;
+            _getPowerCap = Get(delegates, "GetPowerCap") as Func<IMyTerminalBlock, float>;
+            _getMaxHpCap = Get(delegates, "GetMaxHpCap") as Func<IMyTerminalBlock, float>;
+            _isShieldUp = Get(delegates, "IsShieldUp") as Func<IMyTerminalBlock, bool>;
+            _shieldStatus = Get(delegates, "ShieldStatus") as Func<IMyTerminalBlock, string>;
+            _entityBypass = Get(delegates, "EntityBypass") as Func<IMyTerminalBlock, IMyEntity, bool, bool>;
+            _gridHasShield = Get(delegates, "GridHasShield") as Func<IMyCubeGrid, bool>;
+            _gridShieldOnline = Get(delegates, "GridShieldOnline") as Func<IMyCubeGrid, bool>;
+            _protectedByShield = Get(delegates, "ProtectedByShield") as Func<IMyEntity, bool>;
+            _getShieldBlock = Get(delegates, "GetShieldBlock") as Func<IMyEntity, IMyTerminalBlock>;
+            _matchEntToShieldFast = (Func<IMyEntity, bool, IMyTerminalBlock>)Get(delegates, "MatchEntToShieldFast");
+            _matchEntToShieldFastExt = Get(delegates, "MatchEntToShieldFastExt") as Func<MyEntity, bool, MyTuple<IMyTerminalBlock, MyTuple<bool, bool, float, float, float, int>, MyTuple<MatrixD, MatrixD>>?>;
+            _matchEntToShieldFastDetails = Get(delegates, "MatchEntToShieldFastDetails") as Func<MyEntity, bool, MyTuple<IMyTerminalBlock, MyTuple<bool, bool, float, float, float, int>, MyTuple<MatrixD, MatrixD>, MyTuple<bool, bool, float, float>>?>;
+            _isShieldBlock = Get(delegates, "IsShieldBlock") as Func<IMyTerminalBlock, bool>;
+            _getClosestShield = Get(delegates, "GetClosestShield") as Func<Vector3D, IMyTerminalBlock>;
+            _getDistanceToShield = Get(delegates, "GetDistanceToShield") as Func<IMyTerminalBlock, Vector3D, double>;
+            _getClosestShieldPoint = Get(delegates, "GetClosestShieldPoint") as Func<IMyTerminalBlock, Vector3D, Vector3D?>;
+            _getShieldInfo = Get(delegates, "GetShieldInfo") as Func<MyEntity, MyTuple<bool, bool, float, float, float, int>>;
+            _getModulationInfo = Get(delegates, "GetModulationInfo") as Func<MyEntity, MyTuple<bool, bool, float, float>>;
+            _getFaceInfo = Get(delegates, "GetFaceInfo") as Func<IMyTerminalBlock, Vector3D, bool, MyTuple<bool, int, int, float, float>>;
+            _getFaceInfoAndPenChance = Get(delegates, "GetFaceInfoAndPenChance") as Func<IMyTerminalBlock, Vector3D, bool, MyTuple<bool, int, int, float, float,float>>;
+            _addAtacker = Get(delegates, "AddAttacker") as Action<long>;
+            _isBlockProtected = Get(delegates, "IsBlockProtected") as Func<IMySlimBlock, bool>;
+            _getFacesFast = Get(delegates, "GetFacesFast") as Func<MyEntity, MyTuple<bool, Vector3I>>;
+            _getLastAttackers = Get(delegates, "GetLastAttackers") as Action<MyEntity, ICollection<MyTuple<long, float, uint>>>;
+            _isFortified = Get(delegates, "IsFortified") as Func<IMyTerminalBlock, bool>;
 
         }
 

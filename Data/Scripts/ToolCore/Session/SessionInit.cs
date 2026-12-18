@@ -55,7 +55,13 @@ namespace ToolCore.Session
         internal void LoadSettings(ToolCoreSettings serialisedSettings)
         {
             Settings.Update(serialisedSettings);
-            BlockLimits.Update(Session.SessionSettings, serialisedSettings);
+            if (!IsServer)
+                Rates.Set(serialisedSettings.Effective);
+            else if (!_projectionGateLogged && !MyAPIGateway.Session.CreativeMode && !ProjectionBuild.BlockToolsMayBuild(this))
+            {
+                _projectionGateLogged = true;
+                Logs.WriteLine("Block tools will not build from projections: this world has block limits, which a mod cannot check, and RespectPlayerMaxPCU is on in ToolCore.cfg. Hand tools still build them.");
+            }
             LoadVoxelMaterials();
 
             foreach (var toolSet in DefinitionMap.Values)
@@ -71,6 +77,17 @@ namespace ToolCore.Session
 
         internal void LoadVoxelMaterials()
         {
+            // Clients get the server settings more than once (join and respawn): start from empty maps
+            MaterialModifiers.Clear();
+            MaterialCategoryMap.Clear();
+
+            var valid = new bool[256];
+            var hardnessTable = new float[256];
+            var ore = new string[256];
+            var oreRatio = new float[256];
+            for (int i = 0; i < hardnessTable.Length; i++)
+                hardnessTable[i] = 1f;
+
             foreach (var category in Settings.CategoryModifiers.Keys)
             {
                 MaterialCategoryMap.Add(category, new List<MyVoxelMaterialDefinition>());
@@ -78,11 +95,29 @@ namespace ToolCore.Session
 
             foreach (var def in MyDefinitionManager.Static?.GetVoxelMaterialDefinitions())
             {
-                if (def == null || !def.Enabled)
+                if (def == null)
+                    continue;
+
+                // Disabled materials can still be in voxel storage: drills treated them as valid with hardness 1
+                var index = def.Index;
+                valid[index] = true;
+                ore[index] = string.IsNullOrEmpty(def.MinedOre) ? null : def.MinedOre;
+                oreRatio[index] = def.MinedOreRatio;
+
+                if (!def.Enabled)
                     continue;
 
                 LoadVoxelMaterial(def);
+
+                float hardness;
+                if (MaterialModifiers.TryGetValue(def, out hardness))
+                    hardnessTable[index] = hardness;
             }
+
+            MaterialValid = valid;
+            MaterialHardness = hardnessTable;
+            MaterialOre = ore;
+            MaterialOreRatio = oreRatio;
         }
 
         internal void LoadVoxelMaterial(MyVoxelMaterialDefinition def)
@@ -196,11 +231,28 @@ namespace ToolCore.Session
                 if (values == null || values.Length == 0) continue;
 
                 var toolDefs = new List<ToolDefinition>();
-                DefinitionMap[definition.Id] = toolDefs;
 
                 for (int j = 0;  j < values.Length; j++)
                 {
-                    var toolDef = new ToolDefinition(values[j], this);
+                    if (values[j] == null)
+                        continue;
+
+                    ToolDefinition toolDef;
+                    try
+                    {
+                        toolDef = new ToolDefinition(values[j], this, definition.Id.ToString());
+                    }
+                    catch (Exception ex)
+                    {
+                        Logs.WriteLine($"Skipped a tool definition of {definition.Id}: it could not be read ({ex.Message})");
+                        continue;
+                    }
+
+                    if (toolDef.ToolModes.Count == 0)
+                    {
+                        Logs.WriteLine($"Skipped a tool definition of {definition.Id}: it has no valid tool type");
+                        continue;
+                    }
                     toolDefs.Add(toolDef);
 
                     if (definition.Id.TypeId == sorterType)
@@ -209,19 +261,22 @@ namespace ToolCore.Session
                     MyDefinitionId Id = definition.Id;
                     var handDef = MyDefinitionManager.Static.TryGetHandItemDefinition(ref Id) as MyEngineerToolBaseDefinition;
                     if (handDef == null)
-                        return;
+                        continue;
 
                     if (handDef is MyHandDrillDefinition)
                     {
                         var drill = (MyHandDrillDefinition)handDef;
                         drill.HarvestRatioMultiplier = 0f;
                         drill.DistanceMultiplier = 0f;
-                        return;
+                        continue;
                     }
                     handDef.DistanceMultiplier = values[j].Length / 2; //Default reach distance is 2m, total formula = 2m * mult * 3
                     handDef.SpeedMultiplier = 0f;
                 }
 
+                // A block with no usable tool definition is left to the game
+                if (toolDefs.Count > 0)
+                    DefinitionMap[definition.Id] = toolDefs;
             }
         }
 

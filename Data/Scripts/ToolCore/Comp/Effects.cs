@@ -38,7 +38,7 @@ namespace ToolCore.Comp
                     MyEntitySubpart subpart = null;
                     if (!tool.TryGetSubpartRecursive(aDef.Subpart, out subpart))
                     {
-                        Logs.WriteLine($"Subpart '{aDef.Subpart}' not found!");
+                        comp.Session.Logs.WriteLine($"Subpart '{aDef.Subpart}' not found!");
                         continue;
                     }
 
@@ -57,7 +57,7 @@ namespace ToolCore.Comp
                     MyEntity parent = tool;
                     if (pDef.Location == Location.Emitter && !tool.TryGetDummy(pDef.Dummy, out dummy, out parent))
                     {
-                        Logs.WriteLine($"Dummy '{pDef.Dummy}' not found!");
+                        comp.Session.Logs.WriteLine($"Dummy '{pDef.Dummy}' not found!");
                         continue;
                     }
 
@@ -76,7 +76,7 @@ namespace ToolCore.Comp
                     MyEntity startParent = null;
                     if (!tool.TryGetDummy(beamDef.Start, out start, out startParent))
                     {
-                        Logs.WriteLine($"Dummy '{beamDef.Start}' not found!");
+                        comp.Session.Logs.WriteLine($"Dummy '{beamDef.Start}' not found!");
                         continue;
                     }
 
@@ -84,7 +84,7 @@ namespace ToolCore.Comp
                     MyEntity endParent = null;
                     if (beamDef.EndLocation == Location.Emitter && !tool.TryGetDummy(beamDef.End, out end, out endParent))
                     {
-                        Logs.WriteLine($"Dummy '{beamDef.End}' not found!");
+                        comp.Session.Logs.WriteLine($"Dummy '{beamDef.End}' not found!");
                         continue;
                     }
 
@@ -165,7 +165,6 @@ namespace ToolCore.Comp
             internal MyEntitySubpart Subpart;
 
             internal bool Starting;
-            internal bool Running;
             internal bool Ending;
             internal int RemainingDuration;
             internal int TransitionState;
@@ -184,6 +183,8 @@ namespace ToolCore.Comp
             internal IMyModelDummy Dummy;
             internal MyEntity Parent;
             internal MyParticleEffect Particle;
+            /// <summary>The particle does not loop and has played for this activation: coming back into view does not replay it.</summary>
+            internal bool OneShotPlayed;
 
             public ParticleEffect(ParticleEffectDef def, IMyModelDummy dummy, MyEntity parent)
             {

@@ -1,4 +1,5 @@
 ﻿using Sandbox.Game.Entities;
+using System;
 using System.Collections.Generic;
 using ToolCore.Definitions.Serialised;
 using ToolCore.Session;
@@ -24,6 +25,8 @@ namespace ToolCore.Definitions
         internal readonly string EmitterName;
         internal readonly int Rate;
         internal readonly int UpdateInterval;
+        /// <summary>20 minutes: the tick scheduler keeps one slot per tick of an interval.</summary>
+        internal const int MaxUpdateInterval = 72000;
         internal readonly float ActivePower;
         internal readonly float IdlePower;
         internal readonly float NonFriendlyMult;
@@ -37,6 +40,11 @@ namespace ToolCore.Definitions
         internal readonly bool GrindToWaste;
         internal readonly bool? ShowTargetControls;
 
+        /// <summary>
+        /// True when an effect uses the hit point or hit material (RayHit events, Hit locations, material lookups).
+        /// </summary>
+        internal readonly bool EffectsNeedHit;
+
         internal readonly TurretDefinition Turret;
 
         internal Vector3D Offset = Vector3D.Zero;
@@ -45,10 +53,16 @@ namespace ToolCore.Definitions
 
         internal bool HasMaterialModifiers;
 
+        /// <summary>
+        /// Material modifiers indexed by voxel material index, so drill jobs need no dictionary lookups.
+        /// </summary>
+        // Replaced whole (never changed in place) when the settings are loaded again, as drill jobs may be reading them
+        internal float[] MaterialSpeed = MakeTable(1f);
+        internal float[] MaterialHarvest = MakeTable(1f);
+
         internal readonly List<ToolMode> ToolModes = new List<ToolMode>();
         internal readonly List<ToolAction> ToolActions = new List<ToolAction>();
         internal readonly Dictionary<ToolAction, ActionDefinition> ActionMap = new Dictionary<ToolAction, ActionDefinition>();
-        internal readonly List<List<Vector3I>> Layers = new List<List<Vector3I>>();
 
         internal readonly List<Trigger> Triggers = new List<Trigger>();
         internal readonly Dictionary<Trigger, MyTuple<List<AnimationDef>, List<ParticleEffectDef>, List<BeamDef>, SoundDef>> EventEffectDefs = new Dictionary<Trigger, MyTuple<List<AnimationDef>, List<ParticleEffectDef>, List<BeamDef>, SoundDef>>();
@@ -58,7 +72,7 @@ namespace ToolCore.Definitions
 
         internal class TurretDefinition
         {
-            internal readonly int TargetRadiusSqr;
+            internal readonly double TargetRadiusSqr;
             internal readonly float AimingToleranceSqr;
 
             internal BoundingSphereD TargetSphere;
@@ -66,7 +80,7 @@ namespace ToolCore.Definitions
 
             internal TurretDefinition(TurretValues values)
             {
-                TargetRadiusSqr = values.TargetRadius * values.TargetRadius;
+                TargetRadiusSqr = (double)values.TargetRadius * values.TargetRadius; // as an int it overflows from 46341 m
                 TargetSphere = new BoundingSphereD(Vector3D.Zero, values.TargetRadius);
 
                 var aimingTolerance = MathHelper.ToRadians(values.AimingTolerance);
@@ -75,7 +89,7 @@ namespace ToolCore.Definitions
                 for (int i = 0; i < values.Subparts.Length; i++)
                 {
                     var partValues = values.Subparts[i];
-                    if (string.IsNullOrEmpty(partValues.Name))
+                    if (string.IsNullOrEmpty(partValues?.Name))
                         continue;
 
                     var part = new TurretPartDef(partValues);
@@ -91,16 +105,23 @@ namespace ToolCore.Definitions
                 internal readonly float MinRotation;
                 internal readonly float MaxRotation;
                 internal readonly bool RotationCapped;
+                internal readonly float Home;
 
                 internal TurretPartDef(SubpartValues values)
                 {
                     Name = values.Name;
                     RotationAxis = values.RotationAxis;
-                    var range = values.MaxRotation - values.MinRotation;
-                    RotationCapped = range != 0 && range != 360;
-                    MinRotation = MathHelper.ToRadians(values.MinRotation);
-                    MaxRotation = MathHelper.ToRadians(values.MaxRotation);
-                    RotationSpeed = MathHelper.ToRadians(values.RotationSpeed / 60);
+                    // Limits given the wrong way round (Min above Max) are taken as the range between them
+                    var min = Math.Min(values.MinRotation, values.MaxRotation);
+                    var max = Math.Max(values.MinRotation, values.MaxRotation);
+                    var range = max - min;
+                    // A range of 360 or more turns freely (aims come in +/-180); none at all is no limit either
+                    RotationCapped = range > 0 && range < 360;
+                    MinRotation = MathHelper.ToRadians(min);
+                    MaxRotation = MathHelper.ToRadians(max);
+                    RotationSpeed = MathHelper.ToRadians(Math.Abs(values.RotationSpeed) / 60); // a speed, whatever its sign
+                    // Where the part rests without a target: straight ahead, or the nearest limit when straight ahead is outside them
+                    Home = RotationCapped ? MathHelper.Clamp(0f, MinRotation, MaxRotation) : 0f;
                 }
             }
         }
@@ -179,7 +200,8 @@ namespace ToolCore.Definitions
             {
                 Subpart = animation.Subpart;
                 Type = animation.Type;
-                Direction = Vector3.Normalize(animation.Direction);
+                // A zero direction would normalise to NaN: such an animation does not move
+                Direction = ((Vector3)animation.Direction).LengthSquared() > 1e-8f ? Vector3.Normalize(animation.Direction) : Vector3.Zero;
                 Speed = animation.Speed;
                 Duration = animation.Duration;
                 WindupTime = animation.WindupTime;
@@ -191,7 +213,7 @@ namespace ToolCore.Definitions
                 {
                     case AnimationType.Rotate:
                         var radsPerTick = MathHelper.ToRadians(speedTicks);
-                        Transform = Matrix.CreateFromAxisAngle(Direction, radsPerTick);
+                        Transform = Direction == Vector3.Zero ? Matrix.Identity : Matrix.CreateFromAxisAngle(Direction, radsPerTick);
                         if (HasWindup) WindupFraction = radsPerTick / WindupTime;
                         break;
                     case AnimationType.Linear:
@@ -224,13 +246,13 @@ namespace ToolCore.Definitions
                 Dummy = particleEffect.Dummy;
                 Offset = particleEffect.Offset;
 
-                if (!Name.StartsWith("MaterialProperties/"))
+                if (Name == null || !Name.StartsWith("MaterialProperties/"))
                     return;
 
                 Name = Name.Substring(19);
 
                 Lookup = session.ParticleMap.TryGetValue(Name, out ParticleMap);
-                if (!Lookup) Logs.WriteLine("No particle effect map found for material " + Name);
+                if (!Lookup) session.Logs.WriteLine("No particle effect map found for material " + Name);
             }
         }
 
@@ -277,18 +299,25 @@ namespace ToolCore.Definitions
                 Name = Name.Substring(19);
 
                 Lookup = session.SoundMap.TryGetValue(Name, out SoundMap);
-                if (!Lookup) Logs.WriteLine("No sound map found for material " + Name);
+                if (!Lookup) session.Logs.WriteLine("No sound map found for material " + Name);
             }
         }
 
-        public ToolDefinition(ToolValues values, ToolSession session)
+        /// <summary>The block or item the definition is for, for log lines</summary>
+        private readonly string _name;
+
+        public ToolDefinition(ToolValues values, ToolSession session, string name = null)
         {
+            _name = name;
             ToolType = values.Type > 0 ? values.Type : values.ToolType;
+
+            // Set before any early return: tools divide by it
+            UpdateInterval = Math.Max(1, Math.Min(MaxUpdateInterval, values.UpdateInterval));
 
             ToolType.GetModes(ToolModes);
             if (ToolModes.Count == 0)
             {
-                Logs.WriteLine($"Tool definition has no valid tool modes!");
+                session.Logs.WriteLine($"Tool definition has no valid tool modes!");
                 return;
             }
 
@@ -298,7 +327,6 @@ namespace ToolCore.Definitions
             Offset = (Vector3)values.Offset;
             EmitterName = values.Emitter;
             Rate = values.WorkRate > 0 ? values.WorkRate : int.MaxValue;
-            UpdateInterval = values.UpdateInterval;
             ActivePower = values.ActivePower;
             IdlePower = values.IdlePower;
             DamageCharacters = values.DamageCharacters;
@@ -312,20 +340,32 @@ namespace ToolCore.Definitions
             NPCMult = values.NPCMult;
 
             DefineParameters(values, session);
-            IsTurret = DefineTurret(values.Turret, out Turret);
+            IsTurret = DefineTurret(values.Turret, session, out Turret);
             _tempModifiers = values.MaterialSpecificModifiers;
 
-            EventFlags = DefineEvents(values.Events, session, values.Length);
+            EventFlags = DefineEvents(values.Events, session, values.Length, out EffectsNeedHit);
 
         }
 
-        private bool DefineTurret(TurretValues values, out TurretDefinition def)
+        private bool DefineTurret(TurretValues values, ToolSession session, out TurretDefinition def)
         {
             def = null;
-            if (values == null || values.Subparts.Length == 0)
+            if (values?.Subparts == null || values.Subparts.Length == 0)
                 return false;
 
+            for (int i = 0; i < values.Subparts.Length; i++)
+            {
+                var part = values.Subparts[i];
+                if (part != null && part.MinRotation > part.MaxRotation)
+                    session.Logs.WriteLine($"{_name ?? "Tool"}: turret subpart {part.Name}: MinRotation {part.MinRotation} is above MaxRotation {part.MaxRotation}; the range between them ({part.MaxRotation} to {part.MinRotation}) is used");
+            }
             def = new TurretDefinition(values);
+            if (def.Subparts.Count == 0)
+            {
+                def = null; // no named subparts: the turret could not move
+                session.Logs.WriteLine($"{_name ?? "Tool"}: turret definition has no named subparts: the tool is not a turret");
+                return false;
+            }
             return true;
         }
 
@@ -340,38 +380,11 @@ namespace ToolCore.Definitions
             var length = values.Length;
             var boundingRadius = 0f;
 
-            Vector3I pos = new Vector3I();
-            List<Vector3I> layer;
-            var tempLayers = new Dictionary<int, List<Vector3I>>();
             switch (EffectShape)
             {
                 case EffectShape.Sphere:
+                    // (A table of cells by distance was built here for every sphere tool and never read: removed.)
                     EffectSphere = new BoundingSphereD(Vector3D.Zero, radius);
-                    int radiusInt = 2 * MathHelper.CeilToInt(radius);
-                    for (int i = -radiusInt; i <= radiusInt; i++)
-                    {
-                        pos.X = i;
-                        for (int j = -radiusInt; j <= radiusInt; j++)
-                        {
-                            pos.Y = j;
-                            for (int k = -radiusInt; k <= radiusInt; k++)
-                            {
-                                pos.Z = k;
-                                var dist = MathHelper.CeilToInt(((Vector3D)pos).Length());
-                                if (dist > (radiusInt + 1)) continue;
-                                if (tempLayers.TryGetValue(dist, out layer))
-                                    layer.Add(pos);
-                                else tempLayers[dist] = new List<Vector3I>() { pos };
-                            }
-                        }
-                    }
-                    for (int i = 0; i <= radiusInt + 1; i++)
-                    {
-                        if (!tempLayers.ContainsKey(i))
-                            continue;
-
-                        Layers.Add(tempLayers[i]);
-                    }
                     boundingRadius = radius;
                     length = Location == Location.Hit ? length : radius;
                     break;
@@ -379,14 +392,18 @@ namespace ToolCore.Definitions
                     halfExtent = new Vector3(radius, radius, length * 0.5f);
                     EffectBox = new BoundingBox(-halfExtent, halfExtent);
                     EffectSphere = new BoundingSphereD(Vector3D.Zero, halfExtent.Length());
-                    boundingRadius = length;
+                    // The cylinder runs from the work origin forwards: its far rim is this far from the origin
+                    boundingRadius = (float)Math.Sqrt(length * length + radius * radius);
                     break;
                 case EffectShape.Cuboid:
                     EffectBox = new BoundingBox(-halfExtent, halfExtent);
                     var halfExtentLength = (float)halfExtent.Length();
                     EffectSphere = new BoundingSphereD(Vector3D.Zero, halfExtentLength);
                     boundingRadius = halfExtentLength;
-                    length = halfExtentLength;
+                    // (Length defaults to 1 when a definition leaves it out, so a cuboid cannot tell it was set: the half-diagonal.
+                    // A Hit cuboid's ray runs its Length when that is longer: it works only where the ray hits)
+                    // (at least the half-diagonal, so a Hit cuboid with no Length set reaches as far as before)
+                    length = Location == Location.Hit ? Math.Max(length, halfExtentLength) : halfExtentLength;
                     break;
                 case EffectShape.Line:
                     boundingRadius = length * 0.5f; //mm
@@ -406,32 +423,62 @@ namespace ToolCore.Definitions
 
             foreach (var action in values.Actions)
             {
+                if (action == null)
+                    continue;
+
+                if (ActionMap.ContainsKey((ToolAction)action.Type))
+                {
+                    session.Logs.WriteLine($"{_name ?? "Tool"}: the definition has two actions of type {action.Type}: the second is ignored");
+                    continue;
+                }
+
                 var actionValues = new ActionDefinition(action, speed, hRatio, destroyVoxels, halfExtent, radius, length, boundingRadius, EffectShape);
                 ActionMap.Add((ToolAction)action.Type, actionValues);
                 ToolActions.Add((ToolAction)action.Type);
             }
+
+            if (ActionMap.Count == 0)
+            {
+                ActionMap.Add(ToolAction.Primary, new ActionDefinition(speed, hRatio, destroyVoxels, halfExtent, radius, length, boundingRadius));
+                ToolActions.Add(ToolAction.Primary);
+            }
+        }
+
+        private static float[] MakeTable(float value)
+        {
+            var table = new float[256];
+            for (int i = 0; i < table.Length; i++)
+                table[i] = value;
+            return table;
         }
 
         internal void DefineMaterialModifiers(ToolSession session)
         {
+            MaterialModifiers.Clear();
+
             var modifiers = _tempModifiers;
             if (modifiers == null || modifiers.Length == 0)
+            {
+                HasMaterialModifiers = false;
+                MaterialSpeed = MakeTable(1f);
+                MaterialHarvest = MakeTable(1f);
                 return;
-
-            HasMaterialModifiers = true;
+            }
 
             var categories = new Dictionary<string, MaterialModifierDefinition>();
             var subtypes = new Dictionary<string, MaterialModifierDefinition>();
             foreach (var modifier in modifiers)
             {
+                if (modifier == null)
+                    continue; // an empty <Material> entry
                 if (!string.IsNullOrEmpty(modifier.Subtype))
                 {
-                    subtypes.Add(modifier.Subtype, new MaterialModifierDefinition(modifier));
+                    subtypes[modifier.Subtype] = new MaterialModifierDefinition(modifier);
                 }
 
                 if (!string.IsNullOrEmpty(modifier.Category))
                 {
-                    categories.Add(modifier.Category, new MaterialModifierDefinition(modifier));
+                    categories[modifier.Category] = new MaterialModifierDefinition(modifier);
                 }
             }
 
@@ -444,16 +491,46 @@ namespace ToolCore.Definitions
                 foreach (var mat in matList.Value)
                 {
                     MaterialModifierDefinition subtypeMods;
+                    // A modifier for the exact subtype wins over its category
                     if (subtypes.TryGetValue(mat.Id.SubtypeName, out subtypeMods))
-                        MaterialModifiers.Add(mat, subtypeMods);
+                    {
+                        MaterialModifiers[mat] = subtypeMods;
+                        continue;
+                    }
 
-                    MaterialModifiers.Add(mat, mods);
+                    if (!MaterialModifiers.ContainsKey(mat))
+                        MaterialModifiers[mat] = mods;
                 }
             }
+
+            // A modifier for an exact subtype also applies to a material that is in no category
+            if (subtypes.Count > 0)
+            {
+                foreach (var mat in Sandbox.Definitions.MyDefinitionManager.Static.GetVoxelMaterialDefinitions())
+                {
+                    MaterialModifierDefinition subtypeMods;
+                    if (mat != null && !MaterialModifiers.ContainsKey(mat) && subtypes.TryGetValue(mat.Id.SubtypeName, out subtypeMods))
+                        MaterialModifiers[mat] = subtypeMods;
+                }
+            }
+
+            var speed = MakeTable(1f);
+            var harvest = MakeTable(1f);
+            foreach (var pair in MaterialModifiers)
+            {
+                var index = pair.Key.Index;
+                speed[index] = pair.Value.Speed > 0 ? pair.Value.Speed : 1f;
+                harvest[index] = pair.Value.HarvestRatio;
+            }
+
+            MaterialSpeed = speed;
+            MaterialHarvest = harvest;
+            HasMaterialModifiers = true;
         }
 
-        private Trigger DefineEvents(Event[] events, ToolSession session, float maxLength)
+        private Trigger DefineEvents(Event[] events, ToolSession session, float maxLength, out bool needsHit)
         {
+            needsHit = false;
             if (events == null || events.Length == 0)
                 return Trigger.None;
 
@@ -499,12 +576,25 @@ namespace ToolCore.Definitions
                     soundDef = new SoundDef(eventDef.Sound, session);
 
                 var value = new MyTuple<List<AnimationDef>, List<ParticleEffectDef>, List<BeamDef>, SoundDef>(animationDefs, particleEffectDefs, beamDefs, soundDef);
+                if (EventEffectDefs.ContainsKey(eventDef.Trigger))
+                    session.Logs.WriteLine($"Two events for {eventDef.Trigger} in the tool definition of {_name ?? "a block or item"}: the later one is used");
                 EventEffectDefs[eventDef.Trigger] = value;
 
                 if (!Triggers.Contains(eventDef.Trigger))
                     Triggers.Add(eventDef.Trigger);
 
                 flags |= eventDef.Trigger;
+            }
+
+            // Hit information is needed for the events that stay (a later event for the same trigger replaced an earlier one)
+            foreach (var pair in EventEffectDefs)
+            {
+                var value = pair.Value;
+                needsHit |= (pair.Key & Trigger.RayHit) > 0 || value.Item4 != null && value.Item4.Lookup;
+                foreach (var particleDef in value.Item2)
+                    needsHit |= particleDef.Location == Location.Hit || particleDef.Lookup;
+                foreach (var beamDef in value.Item3)
+                    needsHit |= beamDef.EndLocation == Location.Hit;
             }
 
             return flags;

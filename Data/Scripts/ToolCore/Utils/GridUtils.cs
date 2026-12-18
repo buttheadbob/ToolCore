@@ -23,32 +23,179 @@ namespace ToolCore
         internal Vector3D Forward;
         internal Vector3D Up;
         internal float RayLength;
+        /// <summary>The action's values when the scan started (main thread).</summary>
+        internal Definitions.ToolDefinition.ActionDefinition Values;
 
         internal readonly List<MyCubeGrid> Grids = new List<MyCubeGrid>();
-        internal readonly HashSet<IMySlimBlock> HitBlocksHash = new HashSet<IMySlimBlock>();
 
+        /// <summary>
+        /// Block index of each grid in Grids, or null where the grid has none (projections).
+        /// </summary>
+        internal readonly List<BlockIndex> Indexes = new List<BlockIndex>();
+        internal readonly HashSet<IMySlimBlock> HitBlocksHash = new HashSet<IMySlimBlock>();
+        internal readonly List<Vector3I> LinePositions = new List<Vector3I>();
+
+        /// <summary>
+        /// The index this job re-checks for damage, if any, and what the re-check found (applied on the main thread).
+        /// </summary>
+        internal BlockIndex RescanIndex;
+        internal readonly List<IMySlimBlock> DamageFixes = new List<IMySlimBlock>();
+
+        /// <summary>
+        /// Main thread. Adds a target grid and takes a read hold on its block index.
+        /// </summary>
+        internal void AddGrid(ToolSession session, MyCubeGrid grid)
+        {
+            BlockIndex index = null;
+            GridComp gridComp;
+            if (session.GridMap.TryGetValue(grid, out gridComp) && gridComp.Grid == grid)
+            {
+                bool rescan;
+                index = gridComp.AcquireIndex(session.Tick, RescanIndex == null, out rescan);
+                if (index == null)
+                    return; // Too many changes are waiting for other jobs to finish: this grid is skipped this time
+
+                if (rescan)
+                    RescanIndex = index;
+            }
+
+            Grids.Add(grid);
+            Indexes.Add(index);
+        }
+
+        /// <summary>
+        /// Main thread, after the worker job is done: lets go of the block indexes.
+        /// </summary>
         internal void Clean()
         {
+            for (int i = 0; i < Indexes.Count; i++)
+            {
+                var index = Indexes[i];
+                if (index != null)
+                    index.Release(index == RescanIndex, DamageFixes);
+            }
+
             Grids.Clear();
+            Indexes.Clear();
             HitBlocksHash.Clear();
+            LinePositions.Clear();
+            Values = null;
+            DamageFixes.Clear();
+            RescanIndex = null;
+        }
+    }
+
+    /// <summary>
+    /// The tool's work volume in grid cell space. A struct, so the worker jobs need no allocations.
+    /// </summary>
+    internal struct ShapeTest
+    {
+        internal EffectShape Shape;
+        internal Vector3D Centre;
+        internal Vector3D Forward;
+        internal Vector3D EndOffsetAbs;
+        internal double RadiusSqr;
+        internal double HalfLengthSqr;
+        internal MyOrientedBoundingBoxD Obb;
+
+        internal static ShapeTest Sphere(Vector3D centre, double radius)
+        {
+            return new ShapeTest { Shape = EffectShape.Sphere, Centre = centre, RadiusSqr = radius * radius };
+        }
+
+        internal static ShapeTest Cylinder(Vector3D centre, Vector3D forward, double radius, double length)
+        {
+            var endOffset = forward * (length / 2);
+            return new ShapeTest
+            {
+                Shape = EffectShape.Cylinder,
+                Centre = centre + endOffset,
+                Forward = forward,
+                EndOffsetAbs = Vector3D.Abs(endOffset),
+                RadiusSqr = radius * radius,
+                HalfLengthSqr = length * length / 4,
+            };
+        }
+
+        internal static ShapeTest Cuboid(MyOrientedBoundingBoxD obb)
+        {
+            return new ShapeTest { Shape = EffectShape.Cuboid, Obb = obb };
+        }
+
+        /// <summary>
+        /// True when the cell is in the volume. The layer orders the work from the nearest cells out.
+        /// </summary>
+        internal bool Test(ref Vector3I pos, out int layer)
+        {
+            layer = 0;
+            var posD = (Vector3D)pos;
+            double distSqr;
+            switch (Shape)
+            {
+                case EffectShape.Sphere:
+                {
+                    var corner = Vector3D.Clamp(Centre, posD - 0.5, posD + 0.5);
+                    distSqr = Vector3D.DistanceSquared(corner, Centre);
+                    if (distSqr > RadiusSqr)
+                        return false;
+                    break;
+                }
+                case EffectShape.Cylinder:
+                {
+                    var blockOffset = posD - Centre;
+                    var blockDir = Vector3D.ProjectOnPlane(ref blockOffset, ref Forward);
+                    var clampedIntersect = Vector3D.Clamp(posD - blockDir, Centre - EndOffsetAbs, Centre + EndOffsetAbs);
+                    var corner = Vector3D.Clamp(clampedIntersect, posD - 0.5, posD + 0.5);
+
+                    distSqr = Vector3D.DistanceSquared(corner, clampedIntersect);
+                    if (distSqr > RadiusSqr)
+                        return false;
+
+                    var cornerOffset = corner - Centre;
+                    var lengthVector = Vector3D.ProjectOnVector(ref cornerOffset, ref Forward);
+                    // Measured from the middle of the cylinder
+                    if (lengthVector.LengthSquared() > HalfLengthSqr)
+                        return false;
+                    break;
+                }
+                case EffectShape.Cuboid:
+                {
+                    var box = new BoundingBoxD(posD - 0.5, posD + 0.5);
+                    if (Obb.Contains(ref box) == ContainmentType.Disjoint)
+                        return false;
+
+                    distSqr = Vector3D.DistanceSquared(posD, Obb.Center);
+                    break;
+                }
+                default:
+                    return false;
+            }
+
+            layer = (int)Math.Ceiling(distSqr);
+            return true;
         }
     }
 
     internal static class GridUtils
     {
+        /// <summary>
+        /// Worker thread. Reads blocks only through each grid's block index, never the grid itself (except projections).
+        /// </summary>
         internal static void GetBlocksInVolume(this ToolComp comp)
         {
             comp.CallbackComplete = false;
             try
             {
-                var modeData = comp.ModeMap[comp.Mode];
+                // The mode the scan was started in: the main thread can change comp.Mode while it runs
+                var modeData = comp.ModeMap[comp.GridsTaskMode];
                 var def = modeData.Definition;
-                var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
                 var data = comp.GridData;
+                var toolValues = data.Values ?? comp.GetToolValues(modeData.Definition);
 
                 for (int i = 0; i < data.Grids.Count; i++)
                 {
                     var grid = data.Grids[i];
+                    var index = data.Indexes[i];
                     var gridMatrixNI = grid.PositionComp.WorldMatrixNormalizedInv;
                     var localCentre = grid.WorldToGridScaledLocal(data.Position);
                     Vector3D localForward;
@@ -59,6 +206,7 @@ namespace ToolCore
 
                     Vector3D minExtent;
                     Vector3D maxExtent;
+                    var obb = default(MyOrientedBoundingBoxD);
 
                     if (def.EffectShape == EffectShape.Cuboid)
                     {
@@ -66,11 +214,9 @@ namespace ToolCore
                         Vector3D.TransformNormal(ref data.Up, ref gridMatrixNI, out localUp);
                         var orientation = Quaternion.CreateFromForwardUp(localForward, localUp);
 
-                        comp.Obb.Center = localCentre;
-                        comp.Obb.Orientation = orientation;
-                        comp.Obb.HalfExtent = toolValues.HalfExtent * gridSizeR;
-
-                        var box = comp.Obb.GetAABB();
+                        // Local to this job: the main thread uses its own boxes for the same tool
+                        obb = new MyOrientedBoundingBoxD(localCentre, toolValues.HalfExtent * gridSizeR, orientation);
+                        var box = obb.GetAABB();
 
                         minExtent = localCentre - box.HalfExtents;
                         maxExtent = localCentre + box.HalfExtents;
@@ -89,328 +235,138 @@ namespace ToolCore
                         maxExtent = localCentre + radius;
                     }
 
-                    var sMin = Vector3I.Round(minExtent);
-                    var sMax = Vector3I.Round(maxExtent);
+                    var min = Vector3I.Max(Vector3I.Round(minExtent), grid.Min);
+                    var max = Vector3I.Min(Vector3I.Round(maxExtent), grid.Max);
 
-                    var gMin = grid.Min;
-                    var gMax = grid.Max;
+                    // Welders only need damaged blocks, except on projections (which have no index)
+                    var damagedOnly = comp.GridsTaskMode == ToolMode.Weld;
 
-                    var min = Vector3I.Max(sMin, gMin);
-                    var max = Vector3I.Min(sMax, gMax);
-
+                    ShapeTest test;
                     switch (def.EffectShape)
                     {
                         case EffectShape.Sphere:
-                            comp.GetBlocksInSphere(data, grid, min, max, localCentre, radius);
+                            test = ShapeTest.Sphere(localCentre, radius);
+                            comp.ScanVolume(data, grid, index, min, max, ref test, damagedOnly);
                             break;
                         case EffectShape.Cylinder:
-                            comp.GetBlocksInCylinder(data, grid, min, max, localCentre, localForward, toolValues.Radius * gridSizeR, toolValues.Length * gridSizeR);
+                            test = ShapeTest.Cylinder(localCentre, localForward, toolValues.Radius * gridSizeR, toolValues.Length * gridSizeR);
+                            comp.ScanVolume(data, grid, index, min, max, ref test, damagedOnly);
                             break;
                         case EffectShape.Cuboid:
-                            comp.GetBlocksInCuboid(data, grid, min, max, comp.Obb);
+                            test = ShapeTest.Cuboid(obb);
+                            comp.ScanVolume(data, grid, index, min, max, ref test, damagedOnly);
                             break;
                         case EffectShape.Line:
-                            comp.GetBlocksOverlappingLine(data, grid, data.Position, data.Position + data.Forward * toolValues.Length);
+                            comp.GetBlocksOverlappingLine(data, grid, index, data.Position, data.Position + data.Forward * toolValues.Length);
                             break;
                         case EffectShape.Ray:
-                            comp.GetBlockInRayPath(data, grid, data.Position + data.Forward * (data.RayLength + 0.01));
+                            comp.GetBlockInRayPath(data, grid, index, data.Position + data.Forward * (data.RayLength + 0.01));
                             break;
                         default:
                             break;
                     }
+
+                    if (index != null && index == data.RescanIndex)
+                        index.FindDamageMismatches(data.DamageFixes);
 
                     data.HitBlocksHash.Clear();
                 }
             }
             catch (Exception ex)
             {
-                Logs.LogException(ex);
+                comp.Session.Logs.LogException(ex);
             }
         }
 
-        private static void GetBlocksInSphere(this ToolComp comp, GridData data, MyCubeGrid grid,
-            Vector3I min, Vector3I max, Vector3D centre, double radius)
+        /// <summary>
+        /// Worker thread. Walks whichever is smaller: the cells of the volume, or the grid's (damaged) blocks.
+        /// </summary>
+        private static void ScanVolume(this ToolComp comp, GridData data, MyCubeGrid grid, BlockIndex index,
+            Vector3I min, Vector3I max, ref ShapeTest test, bool damagedOnly)
         {
-            int i, j, k;
-            for (i = min.X; i <= max.X; i++)
-            {
-                for (j = min.Y; j <= max.Y; j++)
-                {
-                    for (k = min.Z; k <= max.Z; k++)
-                    {
-                        var pos = new Vector3I(i, j, k);
-
-                        var posD = (Vector3D)pos;
-                        Vector3D corner = Vector3D.Clamp(centre, posD - 0.5, posD + 0.5);
-
-                        var distSqr = Vector3D.DistanceSquared(corner, centre);
-                        if (distSqr > radius * radius)
-                            continue;
-
-                        MyCube cube;
-                        if (!grid.TryGetCube(pos, out cube))
-                            continue;
-
-                        var slim = (IMySlimBlock)cube.CubeBlock;
-                        if (!data.HitBlocksHash.Add(slim))
-                            continue;
-
-                        if (slim.FatBlock != null && slim.FatBlock.MarkedForClose)
-                            continue;
-
-                        var projector = grid.Projector as IMyProjector;
-                        if (projector != null)
-                        {
-                            var diff = Math.Abs(slim.Dithering + 0.25f);
-                            if (diff > 0.24f)
-                                continue;
-                        }
-                        else if (comp.Mode == ToolMode.Weld && slim.IsFullIntegrity && !slim.HasDeformation)
-                            continue;
-
-                        var colour = projector?.SlimBlock.ColorMaskHSV ?? slim.ColorMaskHSV;
-                        if (comp.UseWorkColour && colour.PackHSVToUint() != comp.WorkColourPacked)
-                            continue;
-
-                        var layer = (int)Math.Ceiling(distSqr);
-                        comp.MaxLayer = Math.Max(layer, comp.MaxLayer);
-
-                        List<IMySlimBlock> list;
-                        if (!comp.HitBlockLayers.TryGetValue(layer, out list))
-                        {
-                            list = new List<IMySlimBlock>();
-                            comp.HitBlockLayers[layer] = list;
-                        }
-                        list.Add(slim);
-                    }
-                }
-            }
-        }
-
-        private static void GetBlocksInCylinder(this ToolComp comp, GridData data, MyCubeGrid grid,
-            Vector3I min, Vector3I max, Vector3D centre, Vector3D forward, double radius, double length)
-        {
-            var endOffset = forward * (length / 2);
-            var endOffsetAbs = Vector3D.Abs(endOffset);
-            centre = centre + endOffset;
-
-            //if (debug)
-            //{
-            //    var centrepoint = grid.GridIntegerToWorld(centre);
-            //    DrawScaledPoint(centrepoint, 0.3f, Color.Green);
-            //    var end1 = grid.GridIntegerToWorld(centre + endOffset);
-            //    var end2 = grid.GridIntegerToWorld(centre - endOffset);
-            //    DrawScaledPoint(end1, 0.3f, Color.Green);
-            //    DrawScaledPoint(end2, 0.3f, Color.Green);
-            //    DrawLine(end1, end2, Color.Green, 0.05f);
-            //}
-
-            int i, j, k;
-            for (i = min.X; i <= max.X; i++)
-            {
-                for (j = min.Y; j <= max.Y; j++)
-                {
-                    for (k = min.Z; k <= max.Z; k++)
-                    {
-                        var pos = new Vector3I(i, j, k);
-
-                        var posD = (Vector3D)pos;
-                        var blockOffset = posD - centre;
-                        var blockDir = Vector3D.ProjectOnPlane(ref blockOffset, ref forward);
-
-                        var clampedIntersect = Vector3D.Clamp(posD - blockDir, centre - endOffsetAbs, centre + endOffsetAbs);
-                        var corner = Vector3D.Clamp(clampedIntersect, posD - 0.5, posD + 0.5);
-
-                        //if (debug)
-                        //{
-                        //    var a = grid.GridIntegerToWorld(clampedIntersect);
-                        //    DrawScaledPoint(a, 0.1f, Color.Blue);
-
-                        //    var b = grid.GridIntegerToWorld(corner);
-                        //    DrawScaledPoint(b, 0.2f, Color.Red);
-
-                        //    DrawLine(a, b, Color.Yellow, 0.02f);
-                        //}
-
-                        var distSqr = Vector3D.DistanceSquared(corner, clampedIntersect);
-                        if (distSqr > radius * radius)
-                            continue;
-
-                        var cornerOffset = corner - centre;
-                        var lengthVector = Vector3D.ProjectOnVector(ref cornerOffset, ref forward);
-                        var lengthSqr = lengthVector.LengthSquared();
-                        if (lengthSqr > length * length)
-                            continue;
-
-                        MyCube cube;
-                        if (!grid.TryGetCube(pos, out cube))
-                            continue;
-
-                        var slim = (IMySlimBlock)cube.CubeBlock;
-                        if (!data.HitBlocksHash.Add(slim))
-                            continue;
-
-                        if (slim.FatBlock != null && slim.FatBlock.MarkedForClose)
-                            continue;
-
-                        var projector = grid.Projector as IMyProjector;
-                        if (projector != null)
-                        {
-                            var diff = Math.Abs(slim.Dithering + 0.25f);
-                            if (diff > 0.24f)
-                                continue;
-                        }
-                        else if (comp.Mode == ToolMode.Weld && slim.IsFullIntegrity && !slim.HasDeformation)
-                            continue;
-
-                        var colour = projector?.SlimBlock.ColorMaskHSV ?? slim.ColorMaskHSV;
-                        if (comp.UseWorkColour && colour.PackHSVToUint() != comp.WorkColourPacked)
-                            continue;
-
-                        var layer = (int)Math.Ceiling(distSqr);
-                        comp.MaxLayer = Math.Max(layer, comp.MaxLayer);
-
-                        List<IMySlimBlock> list;
-                        if (!comp.HitBlockLayers.TryGetValue(layer, out list))
-                        {
-                            list = new List<IMySlimBlock>();
-                            comp.HitBlockLayers[layer] = list;
-                        }
-                        list.Add(slim);
-
-                    }
-                }
-            }
-        }
-
-        private static void GetBlocksInCuboid(this ToolComp comp, GridData data, MyCubeGrid grid,
-            Vector3I min, Vector3I max, MyOrientedBoundingBoxD obb)
-        {
-            int i, j, k;
-            for (i = min.X; i <= max.X; i++)
-            {
-                for (j = min.Y; j <= max.Y; j++)
-                {
-                    for (k = min.Z; k <= max.Z; k++)
-                    {
-                        var pos = new Vector3I(i, j, k);
-
-                        var posD = (Vector3D)pos;
-
-                        var box = new BoundingBoxD(posD - 0.5, posD + 0.5);
-                        if (obb.Contains(ref box) == ContainmentType.Disjoint)
-                            continue;
-
-                        MyCube cube;
-                        if (!grid.TryGetCube(pos, out cube))
-                            continue;
-
-                        var slim = (IMySlimBlock)cube.CubeBlock;
-                        if (!data.HitBlocksHash.Add(slim))
-                            continue;
-
-                        if (slim.FatBlock != null && slim.FatBlock.MarkedForClose)
-                            continue;
-
-                        var projector = grid.Projector as IMyProjector;
-                        if (projector != null)
-                        {
-                            var diff = Math.Abs(slim.Dithering + 0.25f);
-                            if (diff > 0.24f)
-                                continue;
-                        }
-                        else if (comp.Mode == ToolMode.Weld && slim.IsFullIntegrity && !slim.HasDeformation)
-                            continue;
-
-                        var colour = projector?.SlimBlock.ColorMaskHSV ?? slim.ColorMaskHSV;
-                        if (comp.UseWorkColour && colour.PackHSVToUint() != comp.WorkColourPacked)
-                            continue;
-
-                        var distSqr = Vector3D.DistanceSquared(posD, obb.Center);
-
-                        var layer = (int)Math.Ceiling(distSqr);
-                        comp.MaxLayer = Math.Max(layer, comp.MaxLayer);
-
-                        List<IMySlimBlock> list;
-                        if (!comp.HitBlockLayers.TryGetValue(layer, out list))
-                        {
-                            list = new List<IMySlimBlock>();
-                            comp.HitBlockLayers[layer] = list;
-                        }
-                        list.Add(slim);
-
-                    }
-                }
-            }
-        }
-
-        private static void GetBlocksOverlappingLine(this ToolComp comp, GridData data, MyCubeGrid grid,
-            Vector3D start, Vector3D end)
-        {
-            var hitPositions = new List<Vector3I>();
-            grid.RayCastCells(start, end, hitPositions);
-
-            for (int i = 0; i < hitPositions.Count; i++)
-            {
-                var pos = hitPositions[i];
-
-                MyCube cube;
-                if (!grid.TryGetCube(pos, out cube))
-                    continue;
-
-                var slim = (IMySlimBlock)cube.CubeBlock;
-                if (!data.HitBlocksHash.Add(slim))
-                    continue;
-
-                if (slim.FatBlock != null && slim.FatBlock.MarkedForClose)
-                    continue;
-
-                var projector = grid.Projector as IMyProjector;
-                if (projector != null)
-                {
-                    var diff = Math.Abs(slim.Dithering + 0.25f);
-                    if (diff > 0.24f)
-                        continue;
-                    //var projGrid = (MyCubeGrid)projector.CubeGrid;
-                    //var projGridPos = projGrid.WorldToGridInteger(grid.GridIntegerToWorld(slim.Position));
-                    //if (projGrid.GetCubeBlock(projGridPos) != null)
-                    //{
-                    //    continue;
-                    //}
-                }
-                else if (comp.Mode == ToolMode.Weld && slim.IsFullIntegrity && !slim.HasDeformation)
-                    continue;
-
-                var colour = projector?.SlimBlock.ColorMaskHSV ?? slim.ColorMaskHSV;
-                if (comp.UseWorkColour && colour.PackHSVToUint() != comp.WorkColourPacked)
-                    continue;
-
-                var distSqr = Vector3D.DistanceSquared(start, grid.GridIntegerToWorld(pos));
-
-                var layer = (int)Math.Ceiling(distSqr);
-                comp.MaxLayer = Math.Max(layer, comp.MaxLayer);
-
-                List<IMySlimBlock> list;
-                if (!comp.HitBlockLayers.TryGetValue(layer, out list))
-                {
-                    list = new List<IMySlimBlock>();
-                    comp.HitBlockLayers[layer] = list;
-                }
-                list.Add(slim);
-            }
-        }
-
-        private static void GetBlockInRayPath(this ToolComp comp, GridData data, MyCubeGrid grid,
-            Vector3D pos)
-        {
-            var localPos = Vector3D.Transform(pos, grid.PositionComp.WorldMatrixNormalizedInv);
-            var cellPos = Vector3I.Round(localPos * grid.GridSizeR);
-
-            MyCube cube;
-            if (!grid.TryGetCube(cellPos, out cube))
+            if (min.X > max.X || min.Y > max.Y || min.Z > max.Z)
                 return;
 
-            var slim = (IMySlimBlock)cube.CubeBlock;
+            var cellCount = (long)(max.X - min.X + 1) * (max.Y - min.Y + 1) * (max.Z - min.Z + 1);
+            if (index != null)
+            {
+                var blocks = damagedOnly ? index.Damaged : index.Blocks;
+                if (blocks.Count < cellCount)
+                {
+                    for (int b = 0; b < blocks.Count; b++)
+                        comp.TestBlock(data, grid, blocks[b], min, max, ref test);
+                    return;
+                }
+            }
+
+            Vector3I pos;
+            for (pos.X = min.X; pos.X <= max.X; pos.X++)
+            {
+                for (pos.Y = min.Y; pos.Y <= max.Y; pos.Y++)
+                {
+                    for (pos.Z = min.Z; pos.Z <= max.Z; pos.Z++)
+                    {
+                        int layer;
+                        if (!test.Test(ref pos, out layer))
+                            continue;
+
+                        var slim = GetBlockAt(grid, index, ref pos);
+                        if (slim != null)
+                            comp.AddCandidate(data, grid, slim, layer);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Worker thread. Tests a block's own cells in the same order as the cell walk, so the layer is the same.
+        /// </summary>
+        private static void TestBlock(this ToolComp comp, GridData data, MyCubeGrid grid, IMySlimBlock slim,
+            Vector3I min, Vector3I max, ref ShapeTest test)
+        {
+            if (slim.CubeGrid != grid)
+                return;
+
+            var bMin = Vector3I.Max(slim.Min, min);
+            var bMax = Vector3I.Min(slim.Max, max);
+
+            Vector3I pos;
+            for (pos.X = bMin.X; pos.X <= bMax.X; pos.X++)
+            {
+                for (pos.Y = bMin.Y; pos.Y <= bMax.Y; pos.Y++)
+                {
+                    for (pos.Z = bMin.Z; pos.Z <= bMax.Z; pos.Z++)
+                    {
+                        int layer;
+                        if (!test.Test(ref pos, out layer))
+                            continue;
+
+                        comp.AddCandidate(data, grid, slim, layer);
+                        return;
+                    }
+                }
+            }
+        }
+
+        private static IMySlimBlock GetBlockAt(MyCubeGrid grid, BlockIndex index, ref Vector3I pos)
+        {
+            if (index != null)
+            {
+                IMySlimBlock indexed;
+                return index.Cells.TryGetValue(pos, out indexed) && indexed.CubeGrid == grid ? indexed : null;
+            }
+
+            MyCube cube;
+            return grid.TryGetCube(pos, out cube) ? cube.CubeBlock : null;
+        }
+
+        /// <summary>
+        /// Worker thread. The filters every candidate block goes through, then adds it to its work layer.
+        /// </summary>
+        private static void AddCandidate(this ToolComp comp, GridData data, MyCubeGrid grid, IMySlimBlock slim, int layer)
+        {
+            if (!data.HitBlocksHash.Add(slim))
+                return;
 
             if (slim.FatBlock != null && slim.FatBlock.MarkedForClose)
                 return;
@@ -422,14 +378,18 @@ namespace ToolCore
                 if (diff > 0.24f)
                     return;
             }
-            else if (comp.Mode == ToolMode.Weld && slim.IsFullIntegrity && !slim.HasDeformation)
+            else if (comp.GridsTaskMode == ToolMode.Weld && slim.IsFullIntegrity && !slim.HasDeformation)
                 return;
 
             var colour = projector?.SlimBlock.ColorMaskHSV ?? slim.ColorMaskHSV;
             if (comp.UseWorkColour && colour.PackHSVToUint() != comp.WorkColourPacked)
                 return;
 
-            var layer = (int)Math.Ceiling(data.RayLength);
+            comp.AddToLayer(slim, layer);
+        }
+
+        private static void AddToLayer(this ToolComp comp, IMySlimBlock slim, int layer)
+        {
             comp.MaxLayer = Math.Max(layer, comp.MaxLayer);
 
             List<IMySlimBlock> list;
@@ -441,43 +401,100 @@ namespace ToolCore
             list.Add(slim);
         }
 
-        internal static void OnGetBlocksComplete(this ToolComp comp)
+        private static void GetBlocksOverlappingLine(this ToolComp comp, GridData data, MyCubeGrid grid, BlockIndex index,
+            Vector3D start, Vector3D end)
         {
-            var session = ToolSession.Instance;
+            var hitPositions = data.LinePositions;
+            hitPositions.Clear();
+            grid.RayCastCells(start, end, hitPositions);
+
+            for (int i = 0; i < hitPositions.Count; i++)
+            {
+                var pos = hitPositions[i];
+                var slim = GetBlockAt(grid, index, ref pos);
+                if (slim == null)
+                    continue;
+
+                var layer = (int)Math.Ceiling(Vector3D.DistanceSquared(start, grid.GridIntegerToWorld(pos)));
+                comp.AddCandidate(data, grid, slim, layer);
+            }
+            hitPositions.Clear();
+        }
+
+        private static void GetBlockInRayPath(this ToolComp comp, GridData data, MyCubeGrid grid, BlockIndex index,
+            Vector3D pos)
+        {
+            var localPos = Vector3D.Transform(pos, grid.PositionComp.WorldMatrixNormalizedInv);
+            var cellPos = Vector3I.Round(localPos * grid.GridSizeR);
+
+            var slim = GetBlockAt(grid, index, ref cellPos);
+            if (slim == null)
+                return;
+
+            comp.AddCandidate(data, grid, slim, (int)Math.Ceiling(data.RayLength));
+        }
+
+        /// <summary>The scan's callback (main thread)</summary>
+        internal static void OnGetBlocksComplete(this ToolComp comp) => OnGetBlocksComplete(comp, true);
+
+        internal static void OnGetBlocksComplete(this ToolComp comp, bool scanned)
+        {
+            var session = comp.Session;
 
             try
             {
                 var modeData = comp.ModeMap[comp.Mode];
                 var def = modeData.Definition;
                 var workSet = comp.WorkSet;
-                var layers = comp.HitBlockLayers;
+                var cacheLayer = comp.CacheLayer;
 
-                var gridData = comp.GridData;
-                var pos = gridData.Position;
+                comp.GridData.Clean();
 
-                if (def.CacheBlocks && gridData.Grids.Count > 0)
+                // The tool was removed while its job ran: do no work for it
+                if (comp.Closed)
+                    return;
+
+                // Turned off while its job ran: no more work, and nothing is remembered for later
+                // As UpdateTool decides: a block must be functional, powered and enabled; a tracking turret works while aligned on a target
+                var turret = modeData.Turret;
+                var aligned = comp._trackTargets && modeData.Definition.IsTurret && turret != null && turret.IsValid && turret.HasTarget && turret.Aligned;
+                var operational = !comp.IsBlock || comp.Functional && comp.Powered && comp.Enabled;
+                var stillShooting = operational && (comp._activated || aligned || comp.GunBase.Shooting || !comp.IsBlock && comp.HandTool.IsShooting);
+                if (!stillShooting)
                 {
-                    for (int s = workSet.Count - 1; s >= 0; s--)
+                    workSet.Clear();
+                    return;
+                }
+
+                // The mode changed while the scan ran: its grids were picked for the old mode (a weld scan keeps
+                // projections and protected grids), so nothing is worked this pass
+                if (comp.Mode != comp.GridsTaskMode)
+                {
+                    workSet.Clear();
+                    return;
+                }
+
+                // Remembered blocks are worked first. The set is rebuilt from the blocks worked in this pass,
+                // so it never holds more than one pass worth of blocks and never holds blocks that stopped progressing.
+                cacheLayer.Clear();
+                if (def.CacheBlocks && comp.Mode != ToolMode.Drill)
+                {
+                    for (int s = 0; s < workSet.Count; s++)
                     {
                         var slim = workSet[s];
-                        var fatClose = slim?.FatBlock == null ? false : slim.FatBlock.MarkedForClose;
-                        var gridClose = slim?.CubeGrid == null || slim.CubeGrid.MarkedForClose;
-                        var skip = slim == null || slim.IsFullyDismounted || comp.Mode == ToolMode.Weld && slim.IsFullIntegrity && !slim.HasDeformation;
-                        if (fatClose || gridClose || skip)
-                        {
-                            workSet.RemoveAt(s);
+                        var grid = slim?.CubeGrid;
+                        if (grid == null || grid.MarkedForClose || slim.FatBlock != null && slim.FatBlock.MarkedForClose || slim.IsFullyDismounted)
                             continue;
-                        }
+
+                        if (comp.Mode == ToolMode.Weld && ((MyCubeGrid)grid).Projector == null && slim.IsFullIntegrity && !slim.HasDeformation)
+                            continue;
+
+                        cacheLayer.Add(slim);
                     }
                 }
-                gridData.Clean();
+                workSet.Clear();
 
-                if (workSet.Count > 0)
-                {
-                    layers[0] = workSet;
-                }
-
-                if (layers.Count > 0)
+                if (cacheLayer.Count > 0 || comp.HitBlockLayers.Count > 0)
                 {
                     switch (comp.Mode)
                     {
@@ -498,26 +515,74 @@ namespace ToolCore
                             break;
                     }
                 }
+
+                // While the scan's blocks are held: what none of them needs leaves the welder
+                if (comp.Mode == ToolMode.Weld && session.IsServer && comp.IsBlock && !MyAPIGateway.Session.CreativeMode)
+                    comp.PushUnneededParts(scanned);
             }
             catch (Exception ex)
             {
-                Logs.LogException(ex);
+                session.Logs.LogException(ex);
             }
             finally
             {
                 try
                 {
+                    comp.GridData.Clean(); // Also when the work above threw: the index holds must always go
                     session.TempBlocks.Clear();
-                    comp.FailedPulls.Clear();
-                    comp.HitBlockLayers.Clear();
-                    comp.MaxLayer = 0;
+                    session.MissingComponents.Clear(); // shared by every tool: nothing carries over to the next one
+                    comp.ClearHitBlockLayers();
+                    comp.CacheLayer.Clear();
+                    comp.Processed.Clear();
+                    comp.GridActionAllowed.Clear();
                 }
                 catch (Exception ex)
                 {
-                    Logs.LogException(ex);
+                    session.Logs.LogException(ex);
                 }
                 comp.CallbackComplete = true;
             }
+        }
+
+        /// <summary>
+        /// Layer -1 is the remembered blocks, then the scanned layers from nearest to furthest.
+        /// </summary>
+        private static List<IMySlimBlock> GetWorkLayer(this ToolComp comp, int index)
+        {
+            if (index < 0)
+                return comp.CacheLayer;
+
+            List<IMySlimBlock> layer;
+            return comp.HitBlockLayers.TryGetValue(index, out layer) ? layer : null;
+        }
+
+        /// <summary>
+        /// Safe zone check for the target grid, once per grid per work pass.
+        /// The ModAPI IncreaseMountLevel does not report a safe zone refusal, so it is checked here first.
+        /// </summary>
+        private static bool IsGridActionAllowed(this ToolComp comp, MyCubeGrid grid, ulong steamId)
+        {
+            bool allowed;
+            if (comp.GridActionAllowed.TryGetValue(grid, out allowed))
+                return allowed;
+
+            // Grinding never touches projections or grids the server protects, whatever put the block in the work set
+            if (comp.Mode == ToolMode.Grind && (grid.Projector != null || grid.Immune || !grid.DestructibleBlocks))
+                allowed = false;
+            else
+                allowed = MySessionComponentSafeZones.IsActionAllowed(grid, Utils.Utils.CastHax(MySessionComponentSafeZones.AllowedActions, (int)comp.Mode), 0L, steamId);
+            comp.GridActionAllowed[grid] = allowed;
+            return allowed;
+        }
+
+        private static void MarkTargetFailed(this ToolComp comp, ModeSpecificData modeData, IMySlimBlock slim)
+        {
+            if (!modeData.Definition.IsTurret || modeData.Turret == null)
+                return;
+
+            modeData.Turret.MarkFailed(slim);
+            if (modeData.Turret.ActiveTarget == slim)
+                modeData.Turret.DeselectTarget();
         }
 
         internal static void GrindBlocks(this ToolComp comp)
@@ -525,19 +590,23 @@ namespace ToolCore
             var modeData = comp.ModeMap[comp.Mode];
             var def = modeData.Definition;
             var inventory = comp.Inventory;
-            var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
+            var toolValues = comp.GetToolValues(modeData.Definition);
             var maxBlocks = def.Rate;
-            var rawGrindAmount = toolValues.Speed * MyAPIGateway.Session.GrinderSpeedMultiplier;
-            var nonFriendlyGrindAmount = (toolValues.Speed - toolValues.Speed * modeData.Definition.NonFriendlyMult) * MyAPIGateway.Session.GrinderSpeedMultiplier;
-            var NPCGrindAmount = (toolValues.Speed - toolValues.Speed * modeData.Definition.NPCMult) * MyAPIGateway.Session.GrinderSpeedMultiplier;
+            var grindRate = MyAPIGateway.Session.GrinderSpeedMultiplier * comp.Session.Rates.Amount(ToolMode.Grind);
+            var rawGrindAmount = toolValues.Speed * grindRate;
+            // A multiplier above 1 in a definition must not make the amount negative
+            var nonFriendlyGrindAmount = Math.Max(0f, (toolValues.Speed - toolValues.Speed * modeData.Definition.NonFriendlyMult) * grindRate);
+            var NPCGrindAmount = Math.Max(0f, (toolValues.Speed - toolValues.Speed * modeData.Definition.NPCMult) * grindRate);
             var grindAmount = 0f;
-            var toolFaction = MyAPIGateway.Session.Factions.TryGetPlayerFaction(comp.IsBlock ? comp.BlockTool.OwnerId : comp.HandTool.OwnerIdentityId);
+            var ownerId = comp.IsBlock ? comp.BlockTool.OwnerId : comp.HandTool.OwnerIdentityId;
+            var steamId = MyAPIGateway.Players.TryGetSteamId(ownerId);
+            var toolFaction = MyAPIGateway.Session.Factions.TryGetPlayerFaction(ownerId);
 
             var count = 0;
-            for (int i = 0; i <= comp.MaxLayer; i++)
+            for (int i = -1; i <= comp.MaxLayer; i++)
             {
-                List<IMySlimBlock> layer;
-                if (!comp.HitBlockLayers.TryGetValue(i, out layer))
+                var layer = comp.GetWorkLayer(i);
+                if (layer == null)
                     continue;
 
                 for (int j = 0; j < layer.Count; j++)
@@ -546,6 +615,8 @@ namespace ToolCore
                         return;
 
                     var slim = layer[j];
+                    if (!comp.Processed.Add(slim))
+                        continue;
                     var fat = slim.FatBlock;
                     var grid = slim.CubeGrid as MyCubeGrid;
                     if (slim.IsFullyDismounted || grid.MarkedForClose || fat != null && fat.MarkedForClose)
@@ -553,10 +624,16 @@ namespace ToolCore
                         if (def.Debug) comp.DebugDrawBlock(slim, Color.Red);
                         continue;
                     }
+                    if (comp.Session.IsServer && !comp.IsGridActionAllowed(grid, steamId))
+                    {
+                        if (def.Debug) comp.DebugDrawBlock(slim, Color.Orange);
+                        continue;
+                    }
+
                     grindAmount = rawGrindAmount;
 
                     var blockOwner = grid.BigOwners != null && grid.BigOwners != null && grid.BigOwners.Count > 0 ? grid.BigOwners[0] : 0;
-                    if (modeData.Definition.NPCMult != 0 && ToolSession.npcIDList.Contains(blockOwner))
+                    if (modeData.Definition.NPCMult != 0 && comp.Session.NpcIds.Contains(blockOwner))
                     {
                         grindAmount = NPCGrindAmount;
                     }
@@ -567,6 +644,10 @@ namespace ToolCore
                             grindAmount = nonFriendlyGrindAmount;
                     }
 
+                    // A definition multiplier of 1 or more leaves nothing to grind: not work, and the block's parts stay
+                    if (grindAmount <= 0f)
+                        continue;
+
                     comp.Working = true;
                     count++;
 
@@ -574,7 +655,7 @@ namespace ToolCore
                     MyCubeBlockDefinition.PreloadConstructionModels(cubeDef);
 
 
-                    if (!ToolSession.Instance.IsServer)
+                    if (!comp.Session.IsServer)
                     {
                         if (def.CacheBlocks)
                         {
@@ -589,7 +670,7 @@ namespace ToolCore
                     }
 
                     MyDamageInformation damageInfo = new MyDamageInformation(false, grindAmount, MyDamageType.Grind, comp.ToolEntity.EntityId);
-                    if (slim.UseDamageSystem) ToolSession.Instance.Session.DamageSystem.RaiseBeforeDamageApplied(slim, ref damageInfo);
+                    if (slim.UseDamageSystem) comp.Session.Session.DamageSystem.RaiseBeforeDamageApplied(slim, ref damageInfo);
 
 
                     if (modeData.Definition.GrindToWaste)
@@ -603,7 +684,7 @@ namespace ToolCore
                         slim.MoveItemsFromConstructionStockpile(inventory, MyItemFlags.None);
                     }
 
-                    if (slim.UseDamageSystem) ToolSession.Instance.Session.DamageSystem.RaiseAfterDamageApplied(slim, damageInfo);
+                    if (slim.UseDamageSystem) comp.Session.Session.DamageSystem.RaiseAfterDamageApplied(slim, damageInfo);
 
                     if (slim.IsFullyDismounted)
                     {
@@ -611,7 +692,7 @@ namespace ToolCore
                         {
                             if (fat != null && fat.HasInventory)
                             {
-                                Utils.Utils.EmptyBlockInventories((MyCubeBlock)fat, comp.Inventory);
+                                Utils.Utils.EmptyBlockInventories((MyCubeBlock)fat, comp.Inventory, comp.Session.TempInventoryItems);
                             }
 
                             slim.SpawnConstructionStockpile();
@@ -641,20 +722,20 @@ namespace ToolCore
             var modeData = comp.ModeMap[comp.Mode];
             var def = modeData.Definition;
             var inventory = comp.Inventory;
-            var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
+            var toolValues = comp.GetToolValues(modeData.Definition);
             var maxBlocks = def.Rate;
             var ownerId = comp.IsBlock ? comp.BlockTool.OwnerId : comp.HandTool.OwnerIdentityId;
             var steamId = MyAPIGateway.Players.TryGetSteamId(ownerId);
 
-            var missing = ToolSession.Instance.MissingComponents;
+            var missing = comp.Session.MissingComponents;
             var creative = MyAPIGateway.Session.CreativeMode;
-            var weldAmount = toolValues.Speed * MyAPIGateway.Session.WelderSpeedMultiplier;
+            var weldAmount = toolValues.Speed * MyAPIGateway.Session.WelderSpeedMultiplier * comp.Session.Rates.Amount(ToolMode.Weld);
 
             var count = 0;
-            for (int i = 0; i <= comp.MaxLayer; i++)
+            for (int i = -1; i <= comp.MaxLayer; i++)
             {
-                List<IMySlimBlock> layer;
-                if (!comp.HitBlockLayers.TryGetValue(i, out layer))
+                var layer = comp.GetWorkLayer(i);
+                if (layer == null)
                     continue;
 
                 for (int j = 0; j < layer.Count; j++)
@@ -663,6 +744,8 @@ namespace ToolCore
                         return;
 
                     var slim = layer[j];
+                    if (!comp.Processed.Add(slim))
+                        continue;
                     var fat = slim.FatBlock;
                     var grid = slim.CubeGrid as MyCubeGrid;
                     if (slim.IsFullyDismounted || grid.MarkedForClose || fat != null && fat.MarkedForClose)
@@ -678,8 +761,40 @@ namespace ToolCore
                         continue;
                     }
 
-                    missing.Clear();
                     var cubeDef = slim.BlockDefinition as MyCubeBlockDefinition;
+
+                    // The checks that can skip a block come before the pull, so nothing is pulled for a block that is not worked
+                    if (projector != null)
+                    {
+                        // The quick check first (clients check what they can: the effects follow)
+                        if (comp.IsBlock && !creative && !ProjectionBuild.BlockToolMayBuildFrom(comp, projector))
+                        {
+                            comp.MarkTargetFailed(modeData, slim);
+                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Yellow);
+                            continue;
+                        }
+
+                        if (projector.CanBuild(slim, true) != BuildCheckResult.OK)
+                        {
+                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Yellow);
+                            continue;
+                        }
+
+                        if (comp.Session.IsServer && steamId > 1 && cubeDef.DLCs != null && cubeDef.DLCs.Length > 0 && !OwnsDLC(cubeDef, steamId))
+                        {
+                            comp.MarkTargetFailed(modeData, slim);
+                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Gold);
+                            continue;
+                        }
+                    }
+                    else if (comp.Session.IsServer && !comp.IsGridActionAllowed(grid, steamId))
+                    {
+                        comp.MarkTargetFailed(modeData, slim);
+                        if (def.Debug) comp.DebugDrawBlock(slim, Color.Orange);
+                        continue;
+                    }
+
+                    missing.Clear();
 
                     if (projector == null)
                     {
@@ -697,26 +812,28 @@ namespace ToolCore
                         }
                     }
 
-                    if (!creative && ToolSession.Instance.MissingComponents.Count > 0 && !comp.TryPullComponents())
+                    // (the server pulls: a client's pull is not kept and would mark the conveyor failed)
+                    // A built block whose own stock (or the tool) holds its next part is welded anyway, as the game's welders do
+                    if (!creative && comp.Session.IsServer && comp.Session.MissingComponents.Count > 0 && !comp.TryPullComponents()
+                        && (projector != null || !slim.CanContinueBuild(inventory)))
                     {
-                        if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
+                        // A block tool's parts for it go into the block's own stock (as the game's ship welder does), so a full tool
+                        // does not keep parts it cannot use. A hand tool's are the player's: the game fills only the block worked.
+                        if (projector == null && comp.IsBlock)
+                            slim.MoveItemsToConstructionStockpile(inventory);
+                        comp.MarkTargetFailed(modeData, slim);
                         if (def.Debug) comp.DebugDrawBlock(slim, Color.Pink);
                         continue;
                     }
 
                     if (projector != null)
                     {
-                        if (projector.CanBuild(slim, true) != BuildCheckResult.OK)
+                        if (!comp.Session.IsServer)
                         {
-                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Yellow);
-                            continue;
-                        }
-
-                        if (!ToolSession.Instance.IsServer)
-                        {
-                            if (!creative && inventory.GetItemAmount(cubeDef.Components[0].Definition.Id) < 1)
+                            var needed = cubeDef.Components;
+                            if (!creative && needed != null && needed.Length != 0 && inventory.GetItemAmount(needed[0].Definition.Id) < 1)
                             {
-                                if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
+                                comp.MarkTargetFailed(modeData, slim);
                                 continue;
                             }
 
@@ -731,23 +848,15 @@ namespace ToolCore
                             continue;
                         }
 
-                        if (steamId > 1 && cubeDef.DLCs != null && cubeDef.DLCs.Length > 0 && !OwnsDLC(cubeDef, steamId))
+                        var builtBy = comp.IsBlock ? comp.BlockTool.SlimBlock.BuiltBy : ownerId;
+                        //Temp check for MP active to avoid NRE in HasClientArmor
+                        var buildOwner = comp.Session.IsMultiPlayer ? ownerId : MyAPIGateway.Session.Player.IdentityId;
+                        if (!comp.BuildProjected(projector, slim, inventory, buildOwner, builtBy, creative))
                         {
-                            if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
-                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Gold);
-                            continue;
-                        }
-
-                        if (!creative && inventory.RemoveItemsOfType(1, cubeDef.Components[0].Definition.Id) < 1)
-                        {
-                            if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
+                            comp.MarkTargetFailed(modeData, slim);
                             if (def.Debug) comp.DebugDrawBlock(slim, Color.Pink);
                             continue;
                         }
-
-                        var builtBy = comp.IsBlock ? comp.BlockTool.SlimBlock.BuiltBy : ownerId;
-                        //Temp check for MP active to avoid NRE in HasClientArmor
-                        projector.Build(slim, ToolSession.Instance.IsMultiPlayer ? ownerId : MyAPIGateway.Session.Player.IdentityId, comp.ToolEntity.EntityId, true, builtBy);
 
                         if (def.CacheBlocks)
                         {
@@ -769,12 +878,16 @@ namespace ToolCore
 
                     if (!slim.IsFullIntegrity && !creative && !slim.CanContinueBuild(inventory))
                     {
-                        if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
+                        // What a block tool pulled for it goes into the block's own stock, as the game's ship welder does, not left in
+                        // the tool. A hand tool's parts are the player's: the game fills only the block worked.
+                        if (comp.Session.IsServer && comp.IsBlock)
+                            slim.MoveItemsToConstructionStockpile(inventory);
+                        comp.MarkTargetFailed(modeData, slim);
                         if (def.Debug) comp.DebugDrawBlock(slim, Color.Blue);
                         continue;
                     }
 
-                    if (!ToolSession.Instance.IsServer)
+                    if (!comp.Session.IsServer)
                     {
                         comp.Working = true;
                         count++;
@@ -807,7 +920,7 @@ namespace ToolCore
 
                     //slim.MoveItemsFromConstructionStockpile(inventory);
 
-                    if (def.CacheBlocks && !slim.IsFullIntegrity || slim.HasDeformation)
+                    if (def.CacheBlocks && (!slim.IsFullIntegrity || slim.HasDeformation))
                     {
                         comp.WorkSet.Add(slim);
                     }
@@ -821,7 +934,7 @@ namespace ToolCore
 
         private static bool TryPullComponents(this ToolComp comp)
         {
-            var session = ToolSession.Instance;
+            var session = comp.Session;
             var inventory = comp.Inventory;
             var tool = comp.ToolEntity;
 
@@ -835,13 +948,13 @@ namespace ToolCore
                 var current = inventory.GetItemAmount(defId);
                 var difference = required - current;
                 MyFixedPoint pulled;
-                if (comp.IsBlock && difference > 0 && inventory.CargoPercentage < 0.999f && !comp.FailedPulls.Contains(subtype))
+                if (comp.IsBlock && difference > 0 && !comp.IsPullFailed(subtype) && comp.Fits(defId))
                 {
-                    pulled = comp.Grid.ConveyorSystem.PullItem(defId, difference, tool, inventory, false);
+                    pulled = ((MyCubeGrid)comp.BlockTool.CubeGrid).ConveyorSystem.PullItem(defId, difference, tool, inventory, false);
                     current += pulled;
                     if (pulled < 1)
                     {
-                        comp.FailedPulls.Add(subtype);
+                        comp.MarkPullFailed(subtype);
                     }
                 }
 
@@ -884,11 +997,11 @@ namespace ToolCore
 
         internal static void WeldBlocksBulk(this ToolComp comp)
         {
-            var session = ToolSession.Instance;
+            var session = comp.Session;
             var modeData = comp.ModeMap[comp.Mode];
             var def = modeData.Definition;
             var inventory = comp.Inventory;
-            var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
+            var toolValues = comp.GetToolValues(modeData.Definition);
             var tool = comp.ToolEntity;
             var tempBlocks = session.TempBlocks;
             var maxBlocks = def.Rate;
@@ -896,12 +1009,13 @@ namespace ToolCore
             var steamId = MyAPIGateway.Players.TryGetSteamId(ownerId);
 
             var missing = session.MissingComponents;
+            missing.Clear(); // shared by every tool: only this pass's blocks
             var tempMissing = session.TempMissing;
             var creative = MyAPIGateway.Session.CreativeMode;
-            var weldAmount = toolValues.Speed * MyAPIGateway.Session.WelderSpeedMultiplier;
+            var weldAmount = toolValues.Speed * MyAPIGateway.Session.WelderSpeedMultiplier * session.Rates.Amount(ToolMode.Weld);
 
             var remaining = maxBlocks;
-            int i = 0, j = 0;
+            int i = -1, j = 0;
             while (remaining > 0 && i <= comp.MaxLayer)
             {
                 tempBlocks.Clear();
@@ -909,8 +1023,8 @@ namespace ToolCore
                 var tryCount = 0;
                 while (i <= comp.MaxLayer)
                 {
-                    List<IMySlimBlock> layer;
-                    if (!comp.HitBlockLayers.TryGetValue(i, out layer))
+                    var layer = comp.GetWorkLayer(i);
+                    if (layer == null)
                     {
                         i++;
                         continue;
@@ -923,6 +1037,9 @@ namespace ToolCore
 
                         var slim = layer[j];
                         j++;
+
+                        if (!comp.Processed.Add(slim))
+                            continue;
 
                         var fat = slim.FatBlock;
                         var grid = slim.CubeGrid as MyCubeGrid;
@@ -939,13 +1056,31 @@ namespace ToolCore
                             continue;
                         }
 
+                        // The checks that can skip a block come before the pull, so nothing is pulled for a block that is not worked
                         if (projector == null)
                         {
+                            if (session.IsServer && !comp.IsGridActionAllowed(grid, steamId))
+                            {
+                                comp.MarkTargetFailed(modeData, slim);
+                                if (def.Debug) comp.DebugDrawBlock(slim, Color.Orange);
+                                continue;
+                            }
+
                             tempMissing.Clear();
                             slim.GetMissingComponents(tempMissing);
-                            if (!creative && comp.FailedPulls.Contains(tempMissing.Keys.FirstOrDefault()))
+                            string firstMissing = null;
+                            foreach (var key in tempMissing.Keys)
                             {
-                                if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
+                                firstMissing = key;
+                                break;
+                            }
+
+                            // Skipped only while this tool's pull failed and it has none of it itself
+                            if (!creative && firstMissing != null && comp.IsPullFailed(firstMissing)
+                                && inventory.GetItemAmount(new MyDefinitionId(typeof(MyObjectBuilder_Component), firstMissing)) < 1
+                                && !slim.CanContinueBuild(inventory))
+                            {
+                                comp.MarkTargetFailed(modeData, slim);
                                 if (def.Debug) comp.DebugDrawBlock(slim, Color.Pink);
                                 continue;
                             }
@@ -969,12 +1104,34 @@ namespace ToolCore
                         }
 
                         var cubeDef = slim.BlockDefinition as MyCubeBlockDefinition;
+                        // The quick check first (clients check what they can: the effects follow)
+                        if (comp.IsBlock && !creative && !ProjectionBuild.BlockToolMayBuildFrom(comp, projector))
+                        {
+                            comp.MarkTargetFailed(modeData, slim);
+                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Yellow);
+                            continue;
+                        }
+
+                        if (projector.CanBuild(slim, true) != BuildCheckResult.OK)
+                        {
+                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Yellow);
+                            continue;
+                        }
+
+                        if (session.IsServer && steamId > 1 && cubeDef.DLCs != null && cubeDef.DLCs.Length > 0 && !OwnsDLC(cubeDef, steamId))
+                        {
+                            comp.MarkTargetFailed(modeData, slim);
+                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Gold);
+                            continue;
+                        }
+
                         var components = cubeDef.Components;
                         if (components != null && components.Length != 0)
                         {
                             var firstComp = components[0].Definition.Id.SubtypeName;
-                            if (!creative && comp.FailedPulls.Contains(firstComp))
+                            if (!creative && comp.IsPullFailed(firstComp) && inventory.GetItemAmount(components[0].Definition.Id) < 1)
                             {
+                                comp.MarkTargetFailed(modeData, slim);
                                 if (def.Debug) comp.DebugDrawBlock(slim, Color.Pink);
                                 continue;
                             }
@@ -1000,7 +1157,7 @@ namespace ToolCore
                     var required = component.Value;
                     if (required == 0)
                     {
-                        Logs.WriteLine("Required component is zero");
+                        comp.Session.Logs.WriteLine("Required component is zero");
                         continue;
                     }
 
@@ -1009,13 +1166,13 @@ namespace ToolCore
 
                     var current = inventory.GetItemAmount(defId);
                     var difference = required - current;
-                    if (comp.IsBlock && difference > 0 && inventory.CargoPercentage < 0.999f && !comp.FailedPulls.Contains(subtype))
+                    if (!creative && comp.Session.IsServer && comp.IsBlock && difference > 0 && !comp.IsPullFailed(subtype) && comp.Fits(defId))
                     {
-                        var pulled = comp.Grid.ConveyorSystem.PullItem(defId, difference, tool, inventory, false);
+                        var pulled = ((MyCubeGrid)comp.BlockTool.CubeGrid).ConveyorSystem.PullItem(defId, difference, tool, inventory, false);
                         current += pulled;
                         if (pulled < 1)
                         {
-                            comp.FailedPulls.Add(subtype);
+                            comp.MarkPullFailed(subtype);
                         }
                     }
 
@@ -1032,17 +1189,13 @@ namespace ToolCore
                     if (grid.Projector != null)
                     {
                         var projector = (IMyProjector)grid.Projector;
-                        if (projector.CanBuild(slim, true) != BuildCheckResult.OK)
-                        {
-                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Yellow);
-                            continue;
-                        }
 
-                        if (!ToolSession.Instance.IsServer)
+                        if (!comp.Session.IsServer)
                         {
-                            if (!creative && inventory.GetItemAmount(cubeDef.Components[0].Definition.Id) < 1)
+                            var needed = cubeDef.Components;
+                            if (!creative && needed != null && needed.Length != 0 && inventory.GetItemAmount(needed[0].Definition.Id) < 1)
                             {
-                                if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
+                                comp.MarkTargetFailed(modeData, slim);
                                 continue;
                             }
 
@@ -1057,23 +1210,15 @@ namespace ToolCore
                             continue;
                         }
 
-                        if (steamId > 1 && cubeDef.DLCs != null && cubeDef.DLCs.Length > 0 && !OwnsDLC(cubeDef, steamId))
+                        var builtBy = comp.IsBlock ? comp.BlockTool.SlimBlock.BuiltBy : ownerId;
+                        //Temp check for MP active to avoid NRE in HasClientArmor
+                        var buildOwner = session.IsMultiPlayer ? ownerId : MyAPIGateway.Session.Player.IdentityId;
+                        if (!comp.BuildProjected(projector, slim, inventory, buildOwner, builtBy, creative))
                         {
-                            if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
-                            if (def.Debug) comp.DebugDrawBlock(slim, Color.Gold);
-                            continue;
-                        }
-
-                        if (!creative && inventory.RemoveItemsOfType(1, cubeDef.Components[0].Definition.Id) < 1)
-                        {
-                            if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
+                            comp.MarkTargetFailed(modeData, slim);
                             if (def.Debug) comp.DebugDrawBlock(slim, Color.Pink);
                             continue;
                         }
-
-                        var builtBy = comp.IsBlock ? comp.BlockTool.SlimBlock.BuiltBy : ownerId;
-                        //Temp check for MP active to avoid NRE in HasClientArmor
-                        projector.Build(slim, session.IsMultiPlayer ? ownerId : MyAPIGateway.Session.Player.IdentityId, tool.EntityId, true, builtBy);
 
                         if (def.CacheBlocks)
                         {
@@ -1094,7 +1239,11 @@ namespace ToolCore
 
                     if (!slim.IsFullIntegrity && !creative && !slim.CanContinueBuild(inventory))
                     {
-                        if (def.IsTurret && modeData.Turret.ActiveTarget == slim) modeData.Turret.DeselectTarget();
+                        // What a block tool pulled for it goes into the block's own stock, as the game's ship welder does, not left in
+                        // the tool. A hand tool's parts are the player's: the game fills only the block worked.
+                        if (session.IsServer && comp.IsBlock)
+                            slim.MoveItemsToConstructionStockpile(inventory);
+                        comp.MarkTargetFailed(modeData, slim);
                         if (def.Debug) comp.DebugDrawBlock(slim, Color.Blue);
                         continue;
                     }
@@ -1126,7 +1275,7 @@ namespace ToolCore
                     slim.IncreaseMountLevel(weldAmount, ownerId, inventory, 0.15f, false);
                     //slim.MoveItemsFromConstructionStockpile(inventory);
 
-                    if (def.CacheBlocks && !slim.IsFullIntegrity || slim.HasDeformation)
+                    if (def.CacheBlocks && (!slim.IsFullIntegrity || slim.HasDeformation))
                     {
                         comp.WorkSet.Add(slim);
                     }
@@ -1139,110 +1288,57 @@ namespace ToolCore
 
         #region Turret targeting
 
+        /// <summary>
+        /// Worker thread. Same scan as the tool's work, in the turret's target sphere.
+        /// </summary>
         internal static void GetBlockTargets(this ToolComp comp)
         {
             comp.CallbackComplete = false;
             try
             {
-                var modeData = comp.ModeMap[comp.Mode];
+                var modeData = comp.ModeMap[comp.GridsTaskMode];
                 var def = modeData.Definition;
-                var toolValues = modeData.Definition.ActionMap[comp.GunBase.Shooting ? comp.GunBase.GunAction : comp.Action];
                 var data = comp.GridData;
 
                 for (int i = 0; i < data.Grids.Count; i++)
                 {
                     var grid = data.Grids[i];
-                    var gridMatrixNI = grid.PositionComp.WorldMatrixNormalizedInv;
+                    var index = data.Indexes[i];
                     var localCentre = grid.WorldToGridScaledLocal(data.Position);
+                    var radius = def.Turret.TargetSphere.Radius * grid.GridSizeR;
 
-                    var gridSizeR = grid.GridSizeR;
-                    var radius = def.Turret.TargetSphere.Radius * gridSizeR;
+                    var min = Vector3I.Max(Vector3I.Round(localCentre - radius), grid.Min);
+                    var max = Vector3I.Min(Vector3I.Round(localCentre + radius), grid.Max);
 
-                    var minExtent = localCentre - radius;
-                    var maxExtent = localCentre + radius;
+                    var test = ShapeTest.Sphere(localCentre, radius);
+                    comp.ScanVolume(data, grid, index, min, max, ref test, comp.GridsTaskMode == ToolMode.Weld);
 
-                    var sMin = Vector3I.Round(minExtent);
-                    var sMax = Vector3I.Round(maxExtent);
+                    if (index != null && index == data.RescanIndex)
+                        index.FindDamageMismatches(data.DamageFixes);
 
-                    var gMin = grid.Min;
-                    var gMax = grid.Max;
-
-                    var min = Vector3I.Max(sMin, gMin);
-                    var max = Vector3I.Min(sMax, gMax);
-
-                    var count = 0;
-                    int x, y, z;
-                    for (x = min.X; x <= max.X; x++)
-                    {
-                        for (y = min.Y; y <= max.Y; y++)
-                        {
-                            for (z = min.Z; z <= max.Z; z++)
-                            {
-                                var pos = new Vector3I(x, y, z);
-
-                                var posD = (Vector3D)pos;
-                                Vector3D corner = Vector3D.Clamp(localCentre, posD - 0.5, posD + 0.5);
-
-                                var distSqr = Vector3D.DistanceSquared(corner, localCentre);
-                                if (distSqr > radius * radius)
-                                    continue;
-
-                                MyCube cube;
-                                if (!grid.TryGetCube(pos, out cube))
-                                    continue;
-
-                                var slim = (IMySlimBlock)cube.CubeBlock;
-                                if (!data.HitBlocksHash.Add(slim))
-                                    continue;
-
-                                if (slim.FatBlock != null && slim.FatBlock.MarkedForClose)
-                                    continue;
-
-                                var projector = grid.Projector as IMyProjector;
-                                if (projector != null)
-                                {
-                                    var diff = Math.Abs(slim.Dithering + 0.25f);
-                                    if (diff > 0.24f)
-                                        continue;
-                                }
-                                else if (comp.Mode == ToolMode.Weld && slim.IsFullIntegrity && !slim.HasDeformation)
-                                    continue;
-
-                                var colour = projector?.SlimBlock.ColorMaskHSV ?? slim.ColorMaskHSV;
-                                if (comp.UseWorkColour && colour.PackHSVToUint() != comp.WorkColourPacked)
-                                    continue;
-
-                                var layer = (int)Math.Ceiling(distSqr);
-                                comp.MaxLayer = Math.Max(layer, comp.MaxLayer);
-
-                                List<IMySlimBlock> list;
-                                if (!comp.HitBlockLayers.TryGetValue(layer, out list))
-                                {
-                                    list = new List<IMySlimBlock>();
-                                    comp.HitBlockLayers[layer] = list;
-                                }
-                                list.Add(slim);
-                                count++;
-                            }
-                        }
-                    }
                     data.HitBlocksHash.Clear();
                 }
             }
             catch (Exception ex)
             {
-                Logs.LogException(ex);
+                comp.Session.Logs.LogException(ex);
             }
         }
 
         internal static void OnGetBlockTargetsComplete(this ToolComp comp)
         {
+            var session = comp.Session;
+            TurretComp turret = null;
             try
             {
-                var session = ToolSession.Instance;
-                var turret = comp.ModeMap[comp.Mode].Turret;
+                // The turret that started the scan; its targets were picked for that mode only
+                ModeSpecificData started;
+                turret = comp.ModeMap.TryGetValue(comp.GridsTaskMode, out started) ? started.Turret : null;
+                if (turret == null || comp.Closed || comp.Mode != comp.GridsTaskMode)
+                    return;
 
-                for (int i = comp.MaxLayer; i > 0; i--)
+                // Furthest first: SelectNewTarget takes targets from the end of the list
+                for (int i = comp.MaxLayer; i >= 0; i--)
                 {
                     List<IMySlimBlock> layer;
                     if (!comp.HitBlockLayers.TryGetValue(i, out layer))
@@ -1254,28 +1350,32 @@ namespace ToolCore
                         var fat = slim.FatBlock;
                         var grid = slim.CubeGrid as MyCubeGrid;
                         if (slim.IsFullyDismounted || grid.MarkedForClose || fat != null && fat.MarkedForClose)
-                        {
                             continue;
-                        }
+
+                        if (turret.IsOnCooldown(slim))
+                            continue;
+
                         turret.Targets.Add(slim);
                     }
                 }
             }
             catch (Exception ex)
             {
-                Logs.LogException(ex);
+                session.Logs.LogException(ex);
             }
             finally
             {
                 try
                 {
-                    comp.MaxLayer = 0;
+                    // After a mode change the turret's targets were cleared for a new scan at once; no back-off
+                    if (comp.Mode == comp.GridsTaskMode)
+                        turret?.OnRefreshComplete();
                     comp.GridData.Clean();
-                    comp.HitBlockLayers.Clear();
+                    comp.ClearHitBlockLayers();
                 }
                 catch (Exception ex)
                 {
-                    Logs.LogException(ex);
+                    session.Logs.LogException(ex);
                 }
                 comp.CallbackComplete = true;
             }

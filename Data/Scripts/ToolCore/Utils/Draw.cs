@@ -7,7 +7,8 @@ namespace ToolCore.Utils
 {
     internal class Draw
     {
-        internal static readonly MyStringId _square = MyStringId.GetOrCompute("Square");
+        // A property, not a field: mods keep no static state between sessions
+        private static MyStringId _square => MyStringId.GetOrCompute("Square");
 
         internal static void DrawLocalVector(Vector3 local, MyEntity entity, MyEntity parent, Color color, float length = 5f)
         {

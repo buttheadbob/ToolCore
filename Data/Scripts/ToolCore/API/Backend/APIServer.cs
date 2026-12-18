@@ -24,8 +24,16 @@ namespace ToolCore.API
 
         private void HandleMessage(object o)
         {
-            if ((o as string) == "ApiEndpointRequest")
-                MyAPIGateway.Utilities.SendModMessage(CHANNEL, _session.API.ModApiMethods);
+            // The game calls the other mods' handlers inside SendModMessage: an error in one must not reach the mod that asked
+            try
+            {
+                if ((o as string) == "ApiEndpointRequest")
+                    MyAPIGateway.Utilities.SendModMessage(CHANNEL, _session.API.ModApiCopy());
+            }
+            catch (Exception ex)
+            {
+                _session.Logs.LogException(ex);
+            }
         }
 
         private bool _isRegistered;
@@ -43,10 +51,10 @@ namespace ToolCore.API
             IsReady = true;
             try
             {
-                MyAPIGateway.Utilities.SendModMessage(CHANNEL, _session.API.ModApiMethods);
+                MyAPIGateway.Utilities.SendModMessage(CHANNEL, _session.API.ModApiCopy());
 
             }
-            catch (Exception ex) { Logs.LogException(ex); }
+            catch (Exception ex) { _session.Logs.LogException(ex); }
         }
 
 

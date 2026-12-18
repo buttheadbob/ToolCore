@@ -17,17 +17,28 @@ namespace ToolCore.Comp
 {
     internal class TurretComp
     {
+        private const int FailedTargetCooldownTicks = 600;
+        private const int MaxRefreshBackoffTicks = 600;
+
         internal readonly List<IMySlimBlock> Targets = new List<IMySlimBlock>();
+        private readonly Dictionary<IMySlimBlock, int> _failedTargets = new Dictionary<IMySlimBlock, int>();
+        private readonly List<IMySlimBlock> _tmpBlocks = new List<IMySlimBlock>();
+        private int _emptyRefreshes;
+        private BoundingSphereD _targetSphere;
+        internal int NextRefreshTick;
 
         internal readonly ToolComp Comp;
         internal readonly TurretDefinition Definition;
+        /// <summary>The mode definition whose part limits the parts use now (UseMode)</summary>
+        internal TurretDefinition ModeDefinition;
         internal readonly TurretPart Part1;
         internal readonly TurretPart Part2;
 
-        internal readonly int UpdateTick;
         internal readonly bool HasTwoParts = true;
 
         internal IMySlimBlock ActiveTarget;
+        /// <summary>Work ticks in a row a Hit turret's beam did not reach its target (SessionLogic)</summary>
+        internal int MissedWorkTicks;
         internal bool HasTarget;
         internal bool HadTarget;
         internal bool Aligned;
@@ -37,7 +48,8 @@ namespace ToolCore.Comp
 
         internal void UpdateModelData(ToolComp comp)
         {
-            IsValid = Part1.UpdateModelData(comp) && (!HasTwoParts || Part2.UpdateModelData(comp));
+            // A turret whose model lacks a part or its dummy stays invalid and does not turn
+            IsValid = Part1 != null && Part1.UpdateModelData(comp) && (!HasTwoParts || Part2 != null && Part2.UpdateModelData(comp));
         }
 
         internal TurretComp(ToolDefinition def, ToolComp comp)
@@ -86,7 +98,7 @@ namespace ToolCore.Comp
                 return;
             }
 
-            Logs.WriteLine("Neither specified turret subpart is a child of the other!");
+            Comp.Session.Logs.WriteLine("Neither specified turret subpart is a child of the other!");
             IsValid = false;
 
         }
@@ -97,7 +109,7 @@ namespace ToolCore.Comp
             MyEntitySubpart subpart;
             if (!Comp.ToolEntity.TryGetSubpartRecursive(partDef.Name, out subpart))
             {
-                Logs.WriteLine($"Failed to find turret subpart {partDef.Name}");
+                Comp.Session.Logs.WriteLine($"Failed to find turret subpart {partDef.Name}");
                 return false;
             }
 
@@ -106,6 +118,12 @@ namespace ToolCore.Comp
             part.Parent = subpart.Parent;
             MyEntity _;
             part.Parent.TryGetDummy("subpart_" + partDef.Name, out part.Empty, out _);
+            if (part.Empty == null)
+            {
+                Comp.Session.Logs.WriteLine($"Failed to find turret dummy subpart_{partDef.Name}");
+                part = null;
+                return false;
+            }
             part.Axis = part.Empty.Matrix.Forward;
 
             return true;
@@ -124,6 +142,9 @@ namespace ToolCore.Comp
             var desiredFacing1 = (Vector3)Vector3D.ProjectOnPlane(ref targetVector1, ref Part1.Axis);
             Part1.DesiredFacing = desiredFacing1;
             var desiredAngle1 = (float)Vector3.Angle(desiredFacing1, Part1.Facing) * Math.Sign(Vector3.Dot(desiredFacing1, Part1.Normal));
+            // A target on the rotation axis has no direction in the plane: hold the current angle
+            if (float.IsNaN(desiredAngle1) || desiredFacing1.LengthSquared() < 1e-8f)
+                desiredAngle1 = Part1.CurrentRotation;
             if (Part1.Definition.RotationCapped && (desiredAngle1 > Part1.Definition.MaxRotation || desiredAngle1 < Part1.Definition.MinRotation))
             {
                 Part1.OutOfBounds = true;
@@ -144,6 +165,8 @@ namespace ToolCore.Comp
                 var desiredFacing2 = (Vector3)Vector3D.ProjectOnPlane(ref targetVector2, ref finalAxis);
                 Part2.DesiredFacing = desiredFacing2;
                 var desiredAngle2 = (float)Vector3.Angle(desiredFacing2, finalFacing) * Math.Sign(Vector3.Dot(desiredFacing2, Part2.Normal));
+                if (float.IsNaN(desiredAngle2) || desiredFacing2.LengthSquared() < 1e-8f)
+                    desiredAngle2 = Part2.CurrentRotation;
                 if (Part2.Definition.RotationCapped && (desiredAngle2 > Part2.Definition.MaxRotation || desiredAngle2 < Part2.Definition.MinRotation))
                 {
                     Part2.OutOfBounds = true;
@@ -158,22 +181,127 @@ namespace ToolCore.Comp
             return true;
         }
 
-        internal void DeselectTarget()
+        /// <summary>
+        /// Keeps a block that could not be worked (no components, safe zone, out of reach) from being picked again straight away.
+        /// </summary>
+        internal void MarkFailed(IMySlimBlock slim)
+        {
+            if (slim == null)
+                return;
+
+            _failedTargets[slim] = Comp.Session.Tick + FailedTargetCooldownTicks;
+        }
+
+        internal bool IsOnCooldown(IMySlimBlock slim)
+        {
+            int until;
+            return _failedTargets.TryGetValue(slim, out until) && until > Comp.Session.Tick;
+        }
+
+        private void PruneFailedTargets()
+        {
+            if (_failedTargets.Count == 0)
+                return;
+
+            var tick = Comp.Session.Tick;
+            foreach (var pair in _failedTargets)
+            {
+                if (pair.Value <= tick || pair.Key.CubeGrid == null || pair.Key.CubeGrid.MarkedForClose)
+                    _tmpBlocks.Add(pair.Key);
+            }
+
+            for (int i = 0; i < _tmpBlocks.Count; i++)
+                _failedTargets.Remove(_tmpBlocks[i]);
+            _tmpBlocks.Clear();
+        }
+
+        /// <summary>
+        /// Called when a target scan finishes. Scans that find nothing back off, up to MaxRefreshBackoffTicks.
+        /// </summary>
+        internal void OnRefreshComplete()
+        {
+            if (Targets.Count > 0)
+            {
+                _emptyRefreshes = 0;
+                NextRefreshTick = 0;
+                return;
+            }
+
+            if (_emptyRefreshes < 6)
+                _emptyRefreshes++;
+
+            var interval = Comp.WorkInterval;
+            NextRefreshTick = Comp.Session.Tick + Math.Min(interval << _emptyRefreshes, MaxRefreshBackoffTicks);
+        }
+
+        internal void ClearTargets()
+        {
+            Targets.Clear();
+            _failedTargets.Clear();
+            _emptyRefreshes = 0;
+            NextRefreshTick = 0;
+            if (HasTarget)
+                DeselectTarget();
+        }
+
+        internal void DeselectTarget(bool refresh = true)
         {
             HadTarget = HasTarget;
             HasTarget = false;
+            ActiveTarget = null;
 
-            if (Comp.IsBlock) Comp.RefreshTerminal();
+            if (refresh && Comp.IsBlock) Comp.RefreshTerminal();
             //Logs.WriteLine("Deselecting target");
+        }
+
+        /// <summary>The parts take their limits, speed and rest position from this mode's turret definition, matched by name</summary>
+        internal void UseMode(TurretDefinition modeTurret)
+        {
+            ModeDefinition = modeTurret;
+            var subparts = modeTurret.Subparts;
+            for (int i = 0; i < subparts.Count; i++)
+            {
+                var part = subparts[i];
+                if (Part1 != null && part.Name == Part1.Definition.Name)
+                    Part1.Definition = part;
+                else if (HasTwoParts && Part2 != null && part.Name == Part2.Definition.Name)
+                    Part2.Definition = part;
+            }
+        }
+
+        /// <summary>
+        /// The parts back to their model pose (rotation 0): modes whose turrets turn the same subparts take turns, and each
+        /// turret's angles count from the pose it last left
+        /// </summary>
+        internal void ResetParts()
+        {
+            ResetPart(Part1);
+            if (HasTwoParts)
+                ResetPart(Part2);
+            Aligned = false;
+        }
+
+        private static void ResetPart(TurretPart part)
+        {
+            if (part?.Subpart == null || part.Empty == null)
+                return;
+            var initial = Matrix.Normalize(part.Empty.Matrix);
+            part.Subpart.PositionComp.SetLocalMatrix(ref initial);
+            part.DesiredRotation = 0f;
+            part.CurrentRotation = 0f;
+            part.VisualRotation = 0f;
         }
 
         internal void GoHome()
         {
-            Part1.DesiredRotation = 0;
-            if (HasTwoParts) Part2.DesiredRotation = 0;
+            Part1.DesiredRotation = Part1.Definition.Home;
+            if (HasTwoParts) Part2.DesiredRotation = Part2.Definition.Home;
         }
 
-        internal void SelectNewTarget(Vector3D worldPos)
+        /// <summary>Both parts rest where they go without a target</summary>
+        internal bool AtHome => Part1.DesiredRotation == Part1.Definition.Home && (!HasTwoParts || Part2.DesiredRotation == Part2.Definition.Home);
+
+        internal void SelectNewTarget(Vector3D worldPos, bool refresh = true)
         {
             //Logs.WriteLine($"Selecting from {Targets.Count} targets");
             for (int i = Targets.Count - 1; i >= 0; i--)
@@ -185,43 +313,48 @@ namespace ToolCore.Comp
 
                 var closing = next.CubeGrid.MarkedForClose || next.FatBlock != null && next.FatBlock.MarkedForClose;
                 var finished = next.IsFullyDismounted || Comp.Mode == ToolMode.Weld && projector == null && next.IsFullIntegrity && !next.HasDeformation;
-                var outOfRange = Vector3D.DistanceSquared(next.CubeGrid.GridIntegerToWorld(next.Position), worldPos) > Definition.TargetRadiusSqr;
-                if (closing || finished || outOfRange || (projector != null && projector.CanBuild(next, true) != BuildCheckResult.OK))
+                // The current mode's range: modes that turn the same subparts share one turret, each with its own range
+                var modeDef = Comp.ModeMap[Comp.Mode].Definition.Turret ?? Definition;
+                var outOfRange = Vector3D.DistanceSquared(next.CubeGrid.GridIntegerToWorld(next.Position), worldPos) > modeDef.TargetRadiusSqr;
+                if (closing || finished || outOfRange || IsOnCooldown(next) || (projector != null && projector.CanBuild(next, true) != BuildCheckResult.OK))
                 {
                     continue;
                 }
 
                 ActiveTarget = next;
-                if (false && !TrackTarget())
-                    continue;
+                MissedWorkTicks = 0;
                 HadTarget = HasTarget;
                 HasTarget = true;
-                if (Comp.IsBlock) Comp.RefreshTerminal();
+                if (refresh && Comp.IsBlock) Comp.RefreshTerminal();
 
-                var target = ActiveTarget.FatBlock?.DisplayNameText ?? ActiveTarget.BlockDefinition.DisplayNameText;
-                //Logs.WriteLine($"Targeting " + target);
                 return;
             }
 
-            HadTarget = false;
+            // Nothing left to pick
+            HadTarget = HasTarget;
+            HasTarget = false;
+            ActiveTarget = null;
+            if (refresh && HadTarget && Comp.IsBlock)
+                Comp.RefreshTerminal(); // the info panel no longer shows the old target
         }
 
         internal void RefreshTargetList(ToolDefinition def, Vector3D worldPos)
         {
             Targets.Clear();
-            //Comp.GridData.Clean(Comp);
-            //Logs.WriteLine("Refreshing target list");
+            PruneFailedTargets();
 
             var ownerId = Comp.IsBlock ? Comp.BlockTool.OwnerId : Comp.HandTool.OwnerIdentityId;
             var toolFaction = MyAPIGateway.Session.Factions.TryGetPlayerFaction(ownerId);
 
             var gridData = Comp.GridData;
-            var turretDef = def.Turret;
-            turretDef.TargetSphere.Center = worldPos;
+            // The definition is shared by every turret of this type: use this turret's own sphere
+            _targetSphere.Center = worldPos;
+            _targetSphere.Radius = def.Turret.TargetSphere.Radius;
 
-            var session = ToolSession.Instance;
+            var session = Comp.Session;
             var entities = session.Entities;
-            MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref turretDef.TargetSphere, entities);
+            entities.Clear();
+            MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref _targetSphere, entities);
             foreach (var entity in entities)
             {
                 if (!(entity is MyCubeGrid))
@@ -229,61 +362,29 @@ namespace ToolCore.Comp
 
                 var grid = entity as MyCubeGrid;
 
-                if (!grid.Editable)
+                // The weld and grind scan's own grid checks (SessionLogic.GridEligible): never a target the tool would not work
+                if (!session.GridEligible(Comp, def, grid, toolFaction, true, true, true))
                     continue;
 
-                if (Comp.IsBlock && !def.AffectOwnGrid && (grid == Comp.Grid || Comp.GridComp.GroupMap.ConnectedGrids.Contains(grid)))
-                    continue;
-
-                var weldMode = Comp.Mode == ToolMode.Weld;
-                var projector = grid.Projector as IMyProjector;
-                if (projector == null)
-                {
-                    if (grid.IsPreview)
-                        continue;
-                }
-                else if (!weldMode || projector.BuildableBlocksCount == 0)
-                {
-                    continue;
-                }
-
-                if (!weldMode && (grid.Immune || !grid.DestructibleBlocks || grid.Physics == null || !grid.Physics.Enabled))
-                    continue;
-
-                if (session.DSAPIReady)
-                {
-                    var shieldBlock = session.DSAPI.MatchEntToShieldFast(entity, true);
-                    if (shieldBlock != null)
-                    {
-                        var relation = Comp.GetRelationToPlayer(shieldBlock.OwnerId, toolFaction);
-                        if (relation > TargetTypes.Friendly)
-                            continue;
-                    }
-                }
-
-                if (Comp.HasTargetControls)
-                {
-                    var gridOwner = grid.Projector?.OwnerId ?? grid.BigOwners.FirstOrDefault();
-                    var relation = Comp.GetRelationToPlayer(gridOwner, toolFaction);
-                    if ((relation & Comp.Targets) == TargetTypes.None)
-                        continue;
-                }
-
-                gridData.Grids.Add(grid);
+                gridData.AddGrid(session, grid);
             }
             entities.Clear();
 
             if (gridData.Grids.Count == 0)
+            {
+                OnRefreshComplete();
                 return;
+            }
 
             gridData.Position = worldPos;
+            Comp.GridsTaskMode = Comp.Mode;
             Comp.GridsTask = MyAPIGateway.Parallel.Start(Comp.GetBlockTargets, Comp.OnGetBlockTargetsComplete);
-            Comp.LastGridsTaskTick = ToolSession.Tick;
+            Comp.LastGridsTaskTick = Comp.Session.Tick;
         }
 
         internal class TurretPart
         {
-            internal readonly TurretDefinition.TurretPartDef Definition;
+            internal TurretDefinition.TurretPartDef Definition;
 
             internal Func<float, Matrix> RotationFactory;
 
@@ -318,6 +419,11 @@ namespace ToolCore.Comp
                 Parent = comp.DummyMap[Empty];
 
                 Position = Empty.Matrix.Translation;
+
+                // Back to the pose the game gives a new subpart (its dummy's matrix): a subpart that was kept through damage or
+                // repair is still turned, and the axes read below would move the turret's zero
+                var initial = Matrix.Normalize(Empty.Matrix);
+                Subpart.PositionComp.SetLocalMatrix(ref initial);
 
                 switch (Definition.RotationAxis)
                 {

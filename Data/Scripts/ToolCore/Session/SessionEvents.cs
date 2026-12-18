@@ -21,21 +21,20 @@ namespace ToolCore.Session
             if (grid != null)
             {
                 grid.AddedToScene += addToStart => _startGrids.Add(grid);
-
-                if (BlockLimits.TrackPCU)
-                {
-                    grid.OnBlockAdded += slim => SlimList.Add(slim);
-                    grid.OnBlockClosed += slim => SlimList.Remove(slim);
-                }
                 return;
             }
 
-            if (BlockLimits.TrackPCU && entity is MyCubeBlock)
+            // The programmable block API: made once the first programmable block appears, on the server, where scripts run
+            if (IsServer && !_pbApiQueued && entity is IMyProgrammableBlock)
             {
-                var block = entity as MyCubeBlock;
-                SlimList.Add(block.SlimBlock);
-                block.OnClose += ent => SlimList.Remove(((MyCubeBlock)ent).SlimBlock);
-
+                lock (InitObj)
+                {
+                    if (!_pbApiQueued)
+                    {
+                        _pbApiQueued = true;
+                        MyAPIGateway.Utilities.InvokeOnGameThread(API.PbInit);
+                    }
+                }
             }
 
             var sorter = entity as IMyConveyorSorter;
@@ -115,7 +114,7 @@ namespace ToolCore.Session
             if (groupData.LinkType != GridLinkTypeEnum.Logical)
                 return;
 
-            var map = GroupMapPool.Count > 0 ? GroupMapPool.Pop() : new GroupMap();
+            var map = GroupMapPool.Count > 0 ? GroupMapPool.Pop() : new GroupMap(this);
             map.Init(groupData);
 
             //groupData.OnReleased += map.OnReleased;
@@ -163,10 +162,19 @@ namespace ToolCore.Session
             {
                 Logs.WriteLine($"PlayerDisconnected() - {id}");
                 IMyPlayer player;
+                var steamId = MyAPIGateway.Multiplayer.Players.TryGetSteamId(id);
                 if (PlayerMap.TryRemove(id, out player))
                 {
-                    player.Controller.ControlledEntityChanged -= OnPlayerController;
+                    if (player.Controller != null)
+                        player.Controller.ControlledEntityChanged -= OnPlayerController;
+
+                    if (steamId == 0)
+                        steamId = player.SteamUserId;
                 }
+
+                Networking.RemoveClient(steamId);
+                if (IsServer)
+                    Skins.RemoveOwner(steamId);
             }
             catch (Exception ex) { Logs.LogException(ex); }
         }

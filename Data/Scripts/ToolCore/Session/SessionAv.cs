@@ -12,6 +12,11 @@ namespace ToolCore.Session
 {
     internal partial class ToolSession
     {
+        // Same distances the game uses for its own tool effects:
+        // ship tools 100 m (MyShipToolBase), hand tools 150 m (MyEngineerToolBase).
+        internal const double BlockEffectDistanceSqr = 100d * 100d;
+        internal const double HandEffectDistanceSqr = 150d * 150d;
+
         internal void AvLoop()
         {
             AvComps.ApplyAdditions();
@@ -19,6 +24,12 @@ namespace ToolCore.Session
             {
                 var comp = AvComps[i];
                 var tool = comp.ToolEntity;
+
+                // Particles and beams are only shown near the camera. Animations and sounds keep running:
+                // animations move parts the player can see from further away, and the game culls sounds itself.
+                var visible = comp.IsEffectRangeVisible(CameraPosition);
+                var becameVisible = visible && !comp.EffectsVisible;
+                comp.EffectsVisible = visible;
 
                 //MyAPIGateway.Utilities.ShowNotification($"Running {comp.ActiveEffects.Count} effects", 16);
                 //for (int j = comp.ActiveEffects.Count - 1; j >= 0; j--)
@@ -33,11 +44,11 @@ namespace ToolCore.Session
                     }
 
 
-                    var particlesFinished = !effects.HasParticles || RunParticles(effects, comp.HitInfo);
+                    var particlesFinished = !effects.HasParticles || RunParticles(effects, comp.HitInfo, visible, becameVisible);
 
                     var animationsFinished = !effects.HasAnimations || RunAnimations(effects);
 
-                    if (effects.HasBeams) RunBeams(effects, comp.HitInfo);
+                    if (effects.HasBeams && visible) RunBeams(effects, comp.HitInfo);
 
                     if (effects.HasSound) RunSound(effects, comp);
 
@@ -91,14 +102,14 @@ namespace ToolCore.Session
                         endPos = Vector3D.Transform(beam.Start.Matrix.Translation + beam.Definition.Length * forward, beam.StartParent.PositionComp.WorldMatrixRef);
                         break;
                     default:
-                        return;
+                        continue; // this beam only: the effect's other beams still draw
                 }
 
                 DrawLine(startPos, endPos, def.Color, def.Width, def.Material);
             }
         }
 
-        internal bool RunParticles(Effects effects, Hit hit)
+        internal bool RunParticles(Effects effects, Hit hit, bool visible, bool becameVisible)
         {
             var particles = effects.ParticleEffects;
             //MyAPIGateway.Utilities.ShowNotification($"Running {particles.Count} particles", 16);
@@ -108,7 +119,12 @@ namespace ToolCore.Session
                 var def = pEffect.Definition;
                 var exists = pEffect.Particle != null;
 
-                if (effects.Expired)
+                // A new activation may play a one-shot again, also one that starts out of view
+                var activated = effects.Restart || effects.LastActiveTick < Tick - 1;
+                if (activated)
+                    pEffect.OneShotPlayed = false;
+
+                if (effects.Expired || !visible)
                 {
                     if (exists)
                     {
@@ -118,7 +134,9 @@ namespace ToolCore.Session
                     continue;
                 }
 
-                var create = effects.Restart || effects.LastActiveTick < Tick - 1;
+                // A particle at the hit point starts once there is a hit (the ray's result comes a tick or two after the event)
+                var create = activated || becameVisible && !pEffect.OneShotPlayed
+                    || def.Location == Location.Hit && hit.IsValid && !exists && !pEffect.OneShotPlayed;
                 if (!create && !exists)
                     continue;
 
@@ -136,6 +154,17 @@ namespace ToolCore.Session
                         position = matrix.Translation + def.Offset;
                         break;
                     case Location.Hit:
+                        if (!hit.IsValid)
+                        {
+                            // Nothing hit: no place for it (the last hit, or the world's origin, would be wrong). A looping one
+                            // stops, and starts again at the next hit
+                            if (exists)
+                            {
+                                pEffect.Particle.Stop(false);
+                                pEffect.Particle = null;
+                            }
+                            continue;
+                        }
                         matrix = MatrixD.Rescale(parent.PositionComp.LocalMatrixRef, -1);
                         position = Vector3D.Transform(hit.Position, parent.PositionComp.WorldMatrixNormalizedInv);
                         break;
@@ -165,6 +194,8 @@ namespace ToolCore.Session
                     {
                         pEffect.Particle = myParticle;
                     }
+                    else
+                        pEffect.OneShotPlayed = true;
                     continue;
                 }
 
@@ -239,7 +270,8 @@ namespace ToolCore.Session
                     switch (def.Type)
                     {
                         case AnimationType.Rotate:
-                            transform = Matrix.CreateFromAxisAngle(def.Direction, anim.TransitionState * def.WindupFraction);
+                            // A zero axis gives a scale, not a rotation
+                            transform = def.Direction == Vector3.Zero ? Matrix.Identity : Matrix.CreateFromAxisAngle(def.Direction, anim.TransitionState * def.WindupFraction);
                             break;
                         case AnimationType.Linear:
                             transform = Matrix.CreateTranslation(def.Direction * anim.TransitionState * def.WindupFraction);
@@ -264,7 +296,7 @@ namespace ToolCore.Session
                         break;
                     case AnimationType.Linear:
                         lm = subpart.PositionComp.LocalMatrixRef;
-                        lm += transform;
+                        lm.Translation += transform.Translation; // adding whole matrices would grow the rotation part each tick
                         subpart.PositionComp.SetLocalMatrix(ref lm);
                         break;
                     case AnimationType.Hide:

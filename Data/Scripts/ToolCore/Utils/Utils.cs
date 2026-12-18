@@ -21,21 +21,19 @@ namespace ToolCore.Utils
     {
         internal static T CastHax<T>(T typeRef, object castObj) => (T)castObj;
 
-        private static readonly List<MyPhysicalInventoryItem> _tmpItemList = new List<MyPhysicalInventoryItem>();
-
-        internal static void EmptyBlockInventories(MyCubeBlock block, MyInventory toolInventory)
+        internal static void EmptyBlockInventories(MyCubeBlock block, MyInventory toolInventory, List<MyPhysicalInventoryItem> tmpItems)
         {
             for (int i = 0; i < block.InventoryCount; i++)
             {
                 MyInventory inventory = block.GetInventory(i);
                 if (!inventory.Empty())
                 {
-                    _tmpItemList.AddRange(inventory.GetItems());
-                    foreach (var item in _tmpItemList)
+                    tmpItems.AddRange(inventory.GetItems());
+                    for (int j = 0; j < tmpItems.Count; j++)
                     {
-                        MyInventory.Transfer(inventory, toolInventory, item.ItemId, -1, null, false);
+                        MyInventory.Transfer(inventory, toolInventory, tmpItems[j].ItemId, -1, null, false);
                     }
-                    _tmpItemList.Clear();
+                    tmpItems.Clear();
                 }
             }
         }
@@ -51,9 +49,10 @@ namespace ToolCore.Utils
             }
 
             ulong steamId = MyAPIGateway.Players.TryGetSteamId(ownerID);
-            if (steamId != 0UL && MyAPIGateway.Session.IsUserAdmin(steamId))
+            // Admins with "ignore PCU limit" skip the checks (as MySession.IsWithinWorldLimits does); other admins are checked
+            if (steamId != 0UL && MyAPIGateway.Session.IsUserAdmin(steamId) && MyAPIGateway.Session.IsUserIgnorePCULimit(steamId))
             {
-                return MyAPIGateway.Session.IsUserIgnorePCULimit(steamId);
+                return true;
             }
 
             if (sessionSettings.MaxGridSize != 0 && blocksCount + blocksToBuild > sessionSettings.MaxGridSize)
@@ -91,6 +90,13 @@ namespace ToolCore.Utils
         internal static bool TryGetSubpartRecursive(this MyEntity entity, string name, out MyEntitySubpart subpart)
         {
             if (string.IsNullOrEmpty(name))
+            {
+                subpart = null;
+                return false;
+            }
+
+            // The game's TryGetSubpart does not check for a missing subpart list
+            if (entity.Subparts == null)
             {
                 subpart = null;
                 return false;
@@ -138,147 +144,47 @@ namespace ToolCore.Utils
 
     }
 
-    internal class FastLookupCachingList<T> : IEnumerable<T>, IReadOnlyList<T>, IReadOnlyCollection<T>
+    /// <summary>
+    /// Ordered set of blocks: list order for iteration, hash set for duplicate checks.
+    /// </summary>
+    internal class BlockCache
     {
-        private readonly List<T> _list = new List<T>();
+        private readonly List<IMySlimBlock> _list = new List<IMySlimBlock>();
+        private readonly HashSet<IMySlimBlock> _set = new HashSet<IMySlimBlock>();
 
-        private readonly List<T> _toAdd = new List<T>();
+        internal int Count => _list.Count;
 
-        private readonly List<T> _toRemove = new List<T>();
+        internal IMySlimBlock this[int index] => _list[index];
 
-        private readonly Dictionary<T, int> _lookup = new Dictionary<T, int>();
-
-        private readonly FastResourceLock _cacheLock = new FastResourceLock();
-
-        private bool _dirty;
-
-        public bool Contains(T item)
+        internal bool Add(IMySlimBlock block)
         {
-            return _lookup.ContainsKey(item);
+            if (block == null || !_set.Add(block))
+                return false;
+
+            _list.Add(block);
+            return true;
         }
 
-        public void Add(T item)
+        internal bool Contains(IMySlimBlock block)
         {
-            using (_cacheLock.AcquireSharedUsing())
-            {
-                _toAdd.Add(item);
-            }
-            _dirty = true;
+            return _set.Contains(block);
         }
 
-        public void Remove(T item)
+        internal void RemoveAt(int index)
         {
-            using (_cacheLock.AcquireSharedUsing())
-            {
-                _toRemove.Add(item);
-            }
-            _dirty = true;
+            _set.Remove(_list[index]);
+            _list.RemoveAt(index);
         }
 
-        public void RemoveImmediate(T item)
+        internal void CopyTo(List<IMySlimBlock> target)
         {
-            int index;
-            if (_lookup.TryGetValue(item, out index))
-            {
-                _list.RemoveAtFast(index);
-                _lookup.Remove(item);
-                if (_list.Count == index)
-                    return;
-
-                _lookup[_list[index]] = index;
-            }
+            target.AddRange(_list);
         }
 
-        public void ApplyChanges()
+        internal void Clear()
         {
-            if (_dirty)
-            {
-                _dirty = false;
-                ApplyAdditions();
-                ApplyRemovals();
-            }
-        }
-
-        public void ApplyAdditions()
-        {
-            using (_cacheLock.AcquireSharedUsing())
-            {
-                var start = _list.Count;
-                for (int i = 0; i < _toAdd.Count; i++)
-                {
-                    var item = _toAdd[i];
-                    if (item == null)
-                    {
-                        Logs.WriteLine("Item null in ApplyAdditions()");
-                        continue;
-                    }
-
-                    if (_lookup.ContainsKey(item))
-                        continue;
-
-                    _list.Add(item);
-                    _lookup[item] = start + i;
-                }
-
-                _toAdd.Clear();
-            }
-        }
-
-        public void ApplyRemovals()
-        {
-            using (_cacheLock.AcquireSharedUsing())
-            {
-                for (int i = 0; i < _toRemove.Count; i++)
-                {
-                    var item = _toRemove[i];
-                    if (item == null)
-                    {
-                        Logs.WriteLine("Item null in ApplyRemovals()");
-                        continue;
-                    }
-
-                    int index;
-                    if (!_lookup.TryGetValue(item, out index))
-                        continue;
-
-                    _list.RemoveAtFast(index);
-                    _lookup.Remove(item);
-                    if (_list.Count == index)
-                        continue;
-
-                    _lookup[_list[index]] = index;
-                }
-
-                _toRemove.Clear();
-            }
-        }
-
-        public void Clear()
-        {
-            using ( _cacheLock.AcquireSharedUsing())
-            {
-                _toAdd.Clear();
-                _toRemove.Clear();
-            }
-            _cacheLock.Dispose();
-
-            _lookup.Clear();
             _list.Clear();
-        }
-
-        public T this[int index] => ((IReadOnlyList<T>)_list)[index];
-
-        public int Count => ((IReadOnlyCollection<T>)_list).Count;
-
-        public IEnumerator<T> GetEnumerator()
-        {
-            return ((IEnumerable<T>)_list).GetEnumerator();
-        }
-
-        IEnumerator IEnumerable.GetEnumerator()
-        {
-            return ((IEnumerable)_list).GetEnumerator();
+            _set.Clear();
         }
     }
-
 }

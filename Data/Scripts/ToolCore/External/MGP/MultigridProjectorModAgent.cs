@@ -175,7 +175,6 @@ namespace MultigridProjector.Api
                 return;
 
             Available = true;
-            ToolSession.Instance.MGPAPIReady = true;
         }
     }
 }

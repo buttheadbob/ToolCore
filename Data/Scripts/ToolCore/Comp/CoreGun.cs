@@ -25,7 +25,6 @@ namespace ToolCore.Comp
         internal bool WantsToShoot;
         internal bool Primary = true;
         internal bool Shooting;
-        internal bool Enabled;
 
         internal ToolComp.ToolAction GunAction;
 
@@ -46,7 +45,7 @@ namespace ToolCore.Comp
 
         public bool EnabledInWorldRules
         {
-            get { return MyAPIGateway.Session.WeaponsEnabled; }
+            get { return true; } // tools, as the game's own ship tools (MyShipToolBase): not weapons
         }
 
         public MyToolBase GunBase
@@ -155,8 +154,10 @@ namespace ToolCore.Comp
         {
             //Logs.WriteLine($"EndShoot : {action}");
             WantsToShoot = false;
+            _comp.Wake = true; // The power need drops now: let the next tick update the sink
 
-            if (_comp._activated || !Shooting)
+            // (also when the tool is On: Shooting must not stay set, UpdateAvState keeps the On states)
+            if (!Shooting)
                 return;
 
             var state = action == MyShootActionEnum.PrimaryAction ? Trigger.LeftClick : Trigger.RightClick;
@@ -216,7 +217,18 @@ namespace ToolCore.Comp
 
         public void OnControlReleased()
         {
+            // The game calls this, and not EndShoot, when the gun leaves the list a controller shoots from (its grid leaves
+            // the group while fire is held). The shot ends here, as the game's own ship tools stop in OnControlReleased.
+            if (!WantsToShoot && !Shooting)
+                return;
+            WantsToShoot = false;
+            _comp.Wake = true;
 
+            if (!Shooting)
+                return;
+
+            // From the lowest click state up: whichever button was held, its states go
+            UpdateShootState(Trigger.LeftClick);
         }
 
         public void Shoot(MyShootActionEnum action, Vector3 direction, Vector3D? overrideWeaponPos, string gunAction = null)
@@ -241,7 +253,7 @@ namespace ToolCore.Comp
 
         public void ShootFailReactionLocal(MyShootActionEnum action, MyGunStatusEnum status)
         {
-            Logs.WriteLine("ShootFailReactionLocal");
+            _comp.Session.Logs.WriteLine("ShootFailReactionLocal");
         }
 
         public bool SupressShootAnimation()

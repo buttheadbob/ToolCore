@@ -84,14 +84,11 @@ namespace ToolCore.Session
                 return;
             }
 
-            for (int index = 0; index < actions.Count; index++)
+            // Other sorters get none of this mod's actions
+            for (int index = actions.Count - 1; index >= 0; index--)
             {
-                var action = actions[index];
-                if (action.Id == SHOOT_ACTION)
-                {
-                    actions.RemoveRange(index, 4);
-                    break;
-                }
+                if (actions[index].Id.StartsWith("ToolCore_", System.StringComparison.Ordinal))
+                    actions.RemoveAt(index);
             }
         }
 
@@ -111,14 +108,14 @@ namespace ToolCore.Session
             _customControls.Add(SelectAction<T>());
             _customControls.Add(DrawSwitch<T>());
 
-            _customControls.Add(SeparatorTurret<T>());
+            _customControls.Add(SeparatorTurret<T>("ToolCore_SeparatorTargets"));
 
             _customControls.Add(ToolTargetOwn<T>());
             _customControls.Add(ToolTargetFriendly<T>());
             _customControls.Add(ToolTargetNeutral<T>());
             _customControls.Add(ToolTargetHostile<T>());
 
-            _customControls.Add(SeparatorTurret<T>());
+            _customControls.Add(SeparatorTurret<T>("ToolCore_SeparatorColour"));
 
             _customControls.Add(UseWorkColourSwitch<T>());
             _customControls.Add(SelectWorkColour<T>());
@@ -187,7 +184,7 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return false;
 
-            return comp._activated;
+            return comp.SyncActivated;
         }
 
         internal void SetActivated(IMyTerminalBlock block, bool activated)
@@ -196,12 +193,12 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var wasActivated = comp._activated;
+            var wasActivated = comp.SyncActivated;
             comp.Activated = activated;
 
-            if (!_session.IsMultiPlayer || comp._activated == wasActivated) return;
+            if (!_session.IsMultiPlayer || comp.SyncActivated == wasActivated) return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Activated, activated));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Activated, activated));
         }
 
         internal IMyTerminalAction CreateActivateOnOffAction<T>() where T : IMyConveyorSorter
@@ -222,13 +219,13 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var wasActivated = comp._activated;
-            comp.Activated = !comp._activated;
+            var wasActivated = comp.SyncActivated;
+            comp.Activated = !comp.SyncActivated;
 
-            if (!_session.IsMultiPlayer || comp._activated == wasActivated)
+            if (!_session.IsMultiPlayer || comp.SyncActivated == wasActivated)
                 return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Activated, comp._activated));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Activated, comp.SyncActivated));
         }
 
         internal void ToggleActivatedWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -237,7 +234,7 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            builder.Append(comp._activated ? "Active" : "Inactive");
+            builder.Append(comp.SyncActivated ? "Active" : "Inactive");
         }
 
         internal IMyTerminalAction CreateActivateOnAction<T>() where T : IMyConveyorSorter
@@ -258,13 +255,13 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var wasActivated = comp._activated;
+            var wasActivated = comp.SyncActivated;
             comp.Activated = true;
 
-            if (!_session.IsMultiPlayer || comp._activated == wasActivated)
+            if (!_session.IsMultiPlayer || comp.SyncActivated == wasActivated)
                 return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Activated, true));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Activated, true));
         }
 
         internal void SetActivatedOnWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -273,7 +270,7 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            builder.Append(comp._activated ? "Active" : "Inactive");
+            builder.Append(comp.SyncActivated ? "Active" : "Inactive");
         }
 
         internal IMyTerminalAction CreateActivateOffAction<T>() where T : IMyConveyorSorter
@@ -294,13 +291,13 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var wasActivated = comp._activated;
-            comp._activated = false;
+            var wasActivated = comp.SyncActivated;
+            comp.Activated = false;
 
-            if (!_session.IsMultiPlayer || comp._activated == wasActivated)
+            if (!_session.IsMultiPlayer || comp.SyncActivated == wasActivated)
                 return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Activated, false));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Activated, false));
         }
 
         internal void SetActivatedOffWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -309,7 +306,7 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            builder.Append(comp._activated ? "Active" : "Inactive");
+            builder.Append(comp.SyncActivated ? "Active" : "Inactive");
         }
 
         #endregion
@@ -339,7 +336,10 @@ namespace ToolCore.Session
         {
             ToolComp comp;
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
+            {
+                _modeList.Clear(); // not another block's list
                 return 0;
+            }
 
             var id = 0;
             _modeList.Clear();
@@ -362,12 +362,12 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            //comp.Mode = (ToolComp.ToolMode)id;
+            var oldMode = comp.Mode;
             comp.SetMode((ToolComp.ToolMode)id);
 
-            if (!_session.IsMultiPlayer) return;
+            if (!_session.IsMultiPlayer || comp.Mode == oldMode) return;
 
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.Mode, (int)comp.Mode));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.Mode, (int)comp.Mode));
         }
 
         internal bool HasModeSelect(IMyTerminalBlock block)
@@ -397,20 +397,38 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var modes = comp.ModeMap.Keys;
-            var enumerator = modes.GetEnumerator();
-            enumerator.MoveNext();
-            while (enumerator.Current != comp.Mode)
+            // Next mode after the current one, wrapping round to the first
+            var first = true;
+            var found = false;
+            var firstMode = comp.Mode;
+            var newMode = comp.Mode;
+            foreach (var mode in comp.ModeMap.Keys)
             {
-                enumerator.MoveNext();
+                if (first)
+                {
+                    firstMode = mode;
+                    newMode = mode;
+                    first = false;
+                }
+
+                if (found)
+                {
+                    newMode = mode;
+                    break;
+                }
+
+                if (mode == comp.Mode)
+                {
+                    found = true;
+                    newMode = firstMode;
+                }
             }
-            var newMode = enumerator.MoveNext() ? enumerator.Current : modes.First();
 
             comp.SetMode(newMode);
 
             if (!_session.IsMultiPlayer) return;
 
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.Mode, (int)comp.Mode));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.Mode, (int)comp.Mode));
         }
 
         internal void SwitchModeWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -449,22 +467,23 @@ namespace ToolCore.Session
         {
             ToolComp comp;
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
+            {
+                _actionList.Clear(); // not another block's list
                 return 0;
+            }
 
-            var id = 0;
             _actionList.Clear();
             var actions = comp.ModeMap[comp.Mode].Definition.ToolActions;
             for (int i = 0; i < actions.Count; i++)
             {
+                // Keyed by the action itself, not its place in this block's list: the same key means the same action on
+                // every block set at once, and from scripts
                 var action = actions[i];
-                if (action == comp.Action)
-                    id = i;
-
-                var item = new MyTerminalControlComboBoxItem { Key = i, Value = MyStringId.GetOrCompute(action.ToString()) };
+                var item = new MyTerminalControlComboBoxItem { Key = (long)action, Value = MyStringId.GetOrCompute(action.ToString()) };
                 _actionList.Add(item);
             }
 
-            return id;
+            return (long)comp.Action;
         }
 
         internal void SetAction(IMyTerminalBlock block, long id)
@@ -473,12 +492,18 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var actions = comp.ModeMap[comp.Mode].Definition.ToolActions;
-            comp.Action = actions[(int)id];
+            // Several blocks can be set at once from the first one's list, and scripts can pass any number
+            if (id < 0 || id > (long)ToolComp.ToolAction.Tertiary)
+                return;
+            var newAction = (ToolComp.ToolAction)id;
+            if (!comp.IsValidAction(comp.Mode, newAction) || newAction == comp.Action)
+                return;
+
+            comp.Action = newAction;
 
             if (!_session.IsMultiPlayer) return;
 
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.Action, (int)comp.Action));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.Action, (int)comp.Action));
         }
 
         internal bool HasActionSelect(IMyTerminalBlock block)
@@ -516,7 +541,7 @@ namespace ToolCore.Session
 
             if (!_session.IsMultiPlayer) return;
 
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.Action, (int)comp.Action));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.Action, (int)comp.Action));
         }
 
         internal void SwitchActionWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -563,11 +588,14 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
+            if (comp.Draw == enabled)
+                return;
+
             comp.Draw = enabled;
 
             if (!_session.IsMultiPlayer) return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Draw, enabled));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Draw, enabled));
         }
 
         internal IMyTerminalAction CreateDrawAction<T>() where T : IMyConveyorSorter
@@ -592,7 +620,7 @@ namespace ToolCore.Session
 
             if (!_session.IsMultiPlayer) return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Draw, comp.Draw));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.Draw, comp.Draw));
         }
 
         internal void ToggleDrawWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -618,9 +646,10 @@ namespace ToolCore.Session
             return c;
         }
 
-        internal IMyTerminalControlSeparator SeparatorTurret<T>() where T : IMyTerminalBlock
+        internal IMyTerminalControlSeparator SeparatorTurret<T>(string id) where T : IMyTerminalBlock
         {
-            var c = MyAPIGateway.TerminalControls.CreateControl<IMyTerminalControlSeparator, T>("ToolCore_Separator");
+            // Every control needs its own id
+            var c = MyAPIGateway.TerminalControls.CreateControl<IMyTerminalControlSeparator, T>(id);
 
             c.Enabled = IsTrue;
             c.Visible = ShowTargetControls;
@@ -691,7 +720,7 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return false;
 
-            return comp._trackTargets;
+            return comp.SyncTrackTargets;
         }
 
         internal void SetTrackTargets(IMyTerminalBlock block, bool enabled)
@@ -700,12 +729,16 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var wasTracking = comp._trackTargets;
+            // A turret setting: not in a mode without a turret (a script can call this in any mode; the server refuses it too)
+            if (enabled && !comp.ModeMap[comp.Mode].Definition.IsTurret)
+                return;
+
+            var wasTracking = comp.SyncTrackTargets;
             comp.TrackTargets = enabled;
 
-            if (!_session.IsMultiPlayer || comp._trackTargets == wasTracking) return;
+            if (!_session.IsMultiPlayer || comp.SyncTrackTargets == wasTracking) return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.TrackTargets, enabled));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.TrackTargets, enabled));
         }
 
         internal IMyTerminalAction CreateTrackTargetsOnOffAction<T>() where T : IMyConveyorSorter
@@ -726,13 +759,13 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var wasEnabled = comp._trackTargets;
-            comp.TrackTargets = !comp._trackTargets;
+            var wasEnabled = comp.SyncTrackTargets;
+            comp.TrackTargets = !comp.SyncTrackTargets;
 
-            if (!_session.IsMultiPlayer || comp._trackTargets == wasEnabled)
+            if (!_session.IsMultiPlayer || comp.SyncTrackTargets == wasEnabled)
                 return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.TrackTargets, comp._trackTargets));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.TrackTargets, comp.SyncTrackTargets));
         }
 
         internal void ToggleTrackTargetsWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -741,7 +774,7 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            builder.Append(comp._trackTargets ? "Enabled" : "Disabled");
+            builder.Append(comp.SyncTrackTargets ? "Enabled" : "Disabled");
         }
 
         internal IMyTerminalAction CreateTrackTargetsOnAction<T>() where T : IMyConveyorSorter
@@ -762,13 +795,13 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var wasEnabled = comp._trackTargets;
+            var wasEnabled = comp.SyncTrackTargets;
             comp.TrackTargets = true;
 
-            if (!_session.IsMultiPlayer || comp._trackTargets == wasEnabled)
+            if (!_session.IsMultiPlayer || comp.SyncTrackTargets == wasEnabled)
                 return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.TrackTargets, true));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.TrackTargets, true));
         }
 
         internal void SetTrackTargetsOnWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -777,7 +810,7 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            builder.Append(comp._trackTargets ? "Enabled" : "Disabled");
+            builder.Append(comp.SyncTrackTargets ? "Enabled" : "Disabled");
         }
 
         internal IMyTerminalAction CreateTrackTargetsOffAction<T>() where T : IMyConveyorSorter
@@ -798,13 +831,13 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            var wasEnabled = comp._trackTargets;
+            var wasEnabled = comp.SyncTrackTargets;
             comp.TrackTargets = false;
 
-            if (!_session.IsMultiPlayer || comp._trackTargets == wasEnabled)
+            if (!_session.IsMultiPlayer || comp.SyncTrackTargets == wasEnabled)
                 return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.TrackTargets, false));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.TrackTargets, false));
         }
 
         internal void SetTrackTargetsOffWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -813,7 +846,7 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
-            builder.Append(comp._trackTargets ? "Enabled" : "Disabled");
+            builder.Append(comp.SyncTrackTargets ? "Enabled" : "Disabled");
         }
 
         #endregion
@@ -853,15 +886,19 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
+            var was = comp.Targets;
             if (on) comp.Targets |= TargetTypes.Own;
             else comp.Targets &= ~TargetTypes.Own;
+
+            if (comp.Targets == was)
+                return;
 
             comp.TargetsDirty = true;
 
             if (!_session.IsMultiPlayer) return;
 
             var syncValue = on ? (int)TargetTypes.Own : - (int)TargetTypes.Own;
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
         }
 
         internal IMyTerminalAction CreateTargetOwnAction<T>() where T : IMyConveyorSorter
@@ -890,7 +927,7 @@ namespace ToolCore.Session
 
             var on = (comp.Targets & TargetTypes.Own) > TargetTypes.None;
             var syncValue = on ? (int)TargetTypes.Own : -(int)TargetTypes.Own;
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
         }
 
         internal void ToggleTargetOwnWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -937,15 +974,19 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
+            var was = comp.Targets;
             if (on) comp.Targets |= TargetTypes.Friendly;
             else comp.Targets &= ~TargetTypes.Friendly;
+
+            if (comp.Targets == was)
+                return;
 
             comp.TargetsDirty = true;
 
             if (!_session.IsMultiPlayer) return;
 
             var syncValue = on ? (int)TargetTypes.Friendly : -(int)TargetTypes.Friendly;
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
         }
 
         internal IMyTerminalAction CreateTargetFriendlyAction<T>() where T : IMyConveyorSorter
@@ -974,7 +1015,7 @@ namespace ToolCore.Session
 
             var on = (comp.Targets & TargetTypes.Friendly) > TargetTypes.None;
             var syncValue = on ? (int)TargetTypes.Friendly : -(int)TargetTypes.Friendly;
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
         }
 
         internal void ToggleTargetFriendlyWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -1021,15 +1062,19 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
+            var was = comp.Targets;
             if (on) comp.Targets |= TargetTypes.Neutral;
             else comp.Targets &= ~TargetTypes.Neutral;
+
+            if (comp.Targets == was)
+                return;
 
             comp.TargetsDirty = true;
 
             if (!_session.IsMultiPlayer) return;
 
             var syncValue = on ? (int)TargetTypes.Neutral : -(int)TargetTypes.Neutral;
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
         }
 
         internal IMyTerminalAction CreateTargetNeutralAction<T>() where T : IMyConveyorSorter
@@ -1052,13 +1097,13 @@ namespace ToolCore.Session
 
             comp.Targets ^= TargetTypes.Neutral;
 
-            if (!_session.IsMultiPlayer) return;
-
             comp.TargetsDirty = true;
+
+            if (!_session.IsMultiPlayer) return;
 
             var on = (comp.Targets & TargetTypes.Neutral) > TargetTypes.None;
             var syncValue = on ? (int)TargetTypes.Neutral : -(int)TargetTypes.Neutral;
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
         }
 
         internal void ToggleTargetNeutralWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -1105,15 +1150,19 @@ namespace ToolCore.Session
             if (!_session.ToolMap.TryGetValue(block.EntityId, out comp))
                 return;
 
+            var was = comp.Targets;
             if (on) comp.Targets |= TargetTypes.Hostile;
             else comp.Targets &= ~TargetTypes.Hostile;
+
+            if (comp.Targets == was)
+                return;
 
             comp.TargetsDirty = true;
 
             if (!_session.IsMultiPlayer) return;
 
             var syncValue = on ? (int)TargetTypes.Hostile : -(int)TargetTypes.Hostile;
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
         }
 
         internal IMyTerminalAction CreateTargetHostileAction<T>() where T : IMyConveyorSorter
@@ -1142,7 +1191,7 @@ namespace ToolCore.Session
 
             var on = (comp.Targets & TargetTypes.Hostile) > TargetTypes.None;
             var syncValue = on ? (int)TargetTypes.Hostile : -(int)TargetTypes.Hostile;
-            _session.Networking.SendPacketToServer(new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
+            _session.Networking.SendUpdate(comp, new SbyteUpdatePacket(comp.ToolEntity.EntityId, FieldType.TargetType, syncValue));
         }
 
         internal void ToggleTargetHostileWriter(IMyTerminalBlock block, StringBuilder builder)
@@ -1205,7 +1254,7 @@ namespace ToolCore.Session
             if (!_session.IsMultiPlayer)
                 return;
 
-            _session.Networking.SendPacketToServer(new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.UseColour, on));
+            _session.Networking.SendUpdate(comp, new BoolUpdatePacket(comp.ToolEntity.EntityId, FieldType.UseColour, on));
         }
 
         // Select
@@ -1263,7 +1312,7 @@ namespace ToolCore.Session
             if (!_session.IsMultiPlayer)
                 return;
 
-            _session.Networking.SendPacketToServer(new UintUpdatePacket(comp.ToolEntity.EntityId, FieldType.Colour, comp.WorkColourPacked));
+            _session.Networking.SendUpdate(comp, new UintUpdatePacket(comp.ToolEntity.EntityId, FieldType.Colour, comp.WorkColourPacked));
         }
 
         // Pick from Color Picker
@@ -1299,14 +1348,14 @@ namespace ToolCore.Session
             if (!_session.IsMultiPlayer)
                 return;
 
-            _session.Networking.SendPacketToServer(new UintUpdatePacket(comp.ToolEntity.EntityId, FieldType.Colour, comp.WorkColourPacked));
+            _session.Networking.SendUpdate(comp, new UintUpdatePacket(comp.ToolEntity.EntityId, FieldType.Colour, comp.WorkColourPacked));
         }
 
         // Set Color Picker
 
         internal IMyTerminalControlButton SetColourPickerButton<T>() where T : IMyConveyorSorter
         {
-            var control = MyAPIGateway.TerminalControls.CreateControl<IMyTerminalControlButton, T>("ToolCore_PickWorkColor");
+            var control = MyAPIGateway.TerminalControls.CreateControl<IMyTerminalControlButton, T>("ToolCore_CopyWorkColor");
             control.Title = MyStringId.GetOrCompute("Copy to Color Picker");
             control.Tooltip = MyStringId.GetOrCompute("Set the active Color Picker slot to the colour selected above");
             control.Action = SetColourPicker;
